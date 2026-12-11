@@ -1,7 +1,7 @@
-import { useEffect, useMemo, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { ApiError, configurationsApi, controlPanelApi } from '@/api';
 import type { ControlPanelState, MachineMode, MachineParams, ManualOperation } from '@/api/types';
-import { ConfirmDialog, EditableNumber, ErrorBanner, Icon, LevelPill, LoadingBlock, Select, Tooltip, useToast, type IconName } from '@/components/ui';
+import { Button, ConfirmDialog, EditableNumber, ErrorBanner, Icon, LevelPill, LoadingBlock, Modal, Select, Tooltip, useToast, type IconName } from '@/components/ui';
 import { useAuth } from '@/context/AuthContext';
 import { useMachine } from '@/context/MachineContext';
 import { useApi } from '@/hooks/useApi';
@@ -23,14 +23,15 @@ const MODE_LABEL: Record<MachineMode, string> = { auto: 'Auto Mode', joystick: '
  * API: GET /machines/:id/control-panel, POST /machines/:id/settings, POST /machines/:id/manual-operations/:key
  */
 export function ControlPanelPage() {
-  const { machines } = useMachine();
+  // Shared machine selection: always a machine that exists (falls back to the first one).
+  const { machines, machineId, setMachineId } = useMachine();
   const { canNav } = useAuth();
   const { toast } = useToast();
   const canOperate = canNav('control-panel', 'edit');
 
-  const [machineId, setMachineId] = useState(machines[0]?.id ?? 'm1');
   const machine = machines.find((m) => m.id === machineId);
-  const state = useApi(() => controlPanelApi.state(machineId), [machineId], { pollMs: 5000 });
+  // refreshes by itself every 2 s (mode from the HMI, feedback, counts); the server reads the PLC every 2 s too
+  const state = useApi(() => controlPanelApi.state(machineId), [machineId], { pollMs: 2000 });
   const componentsQ = useApi(() => configurationsApi.components(), []);
 
   // Local selections (sent with Apply)
@@ -39,6 +40,9 @@ export function ControlPanelPage() {
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [logsOpen, setLogsOpen] = useState(false);
+  const [confirming, setConfirming] = useState(false);
+  /** "Inoculant weight is confirmed" popup text */
+  const [confirmedMsg, setConfirmedMsg] = useState<string | null>(null);
 
   const applied = state.data;
   useEffect(() => {
@@ -71,30 +75,41 @@ export function ControlPanelPage() {
   const plcFilled = !!params && !!params.componentName && params.pouringTimeSec > 0 && params.flowRateGmsPerSec > 0;
   const plcSaved = !!applied && !!applied.params.componentName && applied.params.pouringTimeSec > 0 && applied.params.flowRateGmsPerSec > 0 && !paramsDirty;
 
-  /** Apply button: Manual Mode applies straight away (no popup) and opens the chamber; other modes ask first. */
+  /** Use a server answer only if it is a full Control Panel state; otherwise just reload it (never crash). */
+  function setState(next: ControlPanelState | null | undefined) {
+    if (next && next.params && Array.isArray(next.manualOps)) state.setData(next);
+    else state.reload();
+  }
+
+  /** Apply button: applies straight away (no popup). Nothing is opened automatically — chambers only on Open. */
   function onApplyClick() {
     if (!plcFilled) {
       toast('Fill the PLC settings first: choose a component (pouring time and flow rate) before applying.');
       return;
     }
-    // No confirmation popup in any mode; only Manual Mode also opens the chamber.
-    void doApply(mode === 'manual');
+    void doApply();
   }
 
-  async function doApply(openChamber = false) {
+  /** Refresh button: read the mode + feedback from the PLC now (e.g. after the mode was changed on the HMI). */
+  const [refreshing, setRefreshing] = useState(false);
+  async function refreshFromPlc() {
+    setRefreshing(true);
+    try {
+      setState(await controlPanelApi.refresh(machineId));
+    } catch (e) {
+      toast(e instanceof ApiError ? e.message : 'Could not read the PLC.');
+    } finally {
+      setRefreshing(false);
+    }
+  }
+
+  async function doApply() {
     if (!params) return;
     setBusy(true);
     try {
-      let next = await controlPanelApi.apply(machineId, { mode, params });
-      state.setData(next);
+      setState(await controlPanelApi.apply(machineId, { mode, params }));
       toast(`Settings applied to ${machine?.machineName ?? 'machine'}.`);
       setConfirmOpen(false);
-      // Manual Mode: open the chamber as soon as the settings are saved.
-      const chamber = next.manualOps.find((o) => o.kind === 'chamber');
-      if (openChamber && chamber && !chamber.active) {
-        next = await controlPanelApi.manualOperation(machineId, chamber.key, 'start');
-        state.setData(next);
-      }
     } catch (e) {
       toast(e instanceof ApiError ? e.message : 'Could not apply settings.');
     } finally {
@@ -102,11 +117,30 @@ export function ControlPanelPage() {
     }
   }
 
+  // One PLC pulse per chamber at a time: a second tap while the first is still running is ignored.
+  const opsInFlight = useRef(new Set<string>());
   async function toggleOp(op: ManualOperation, start: boolean) {
+    if (opsInFlight.current.has(op.key)) return;
+    opsInFlight.current.add(op.key);
     try {
-      state.setData(await controlPanelApi.manualOperation(machineId, op.key, start ? 'start' : 'stop'));
+      setState(await controlPanelApi.manualOperation(machineId, op.key, start ? 'start' : 'stop'));
     } catch (e) {
       toast(e instanceof ApiError ? e.message : 'Operation failed.');
+    } finally {
+      opsInFlight.current.delete(op.key);
+    }
+  }
+
+  /** Confirm Inoculant: write the confirm tag; on success show the popup. */
+  async function confirmInoculant() {
+    setConfirming(true);
+    try {
+      const r = await controlPanelApi.confirmInoculant(machineId);
+      setConfirmedMsg(r.weightGms != null ? `Inoculant weight is confirmed (${round2(r.weightGms)} gms).` : 'Inoculant weight is confirmed.');
+    } catch (e) {
+      toast(e instanceof ApiError ? e.message : 'Could not confirm the inoculant weight.');
+    } finally {
+      setConfirming(false);
     }
   }
 
@@ -150,6 +184,15 @@ export function ControlPanelPage() {
           </button>
           <button
             type="button"
+            onClick={() => void refreshFromPlc()}
+            disabled={refreshing}
+            title="Read the mode and feedback from the PLC now"
+            className="flex h-[38px] items-center justify-center gap-2 rounded-circle border border-gray-400 bg-white px-[18px] type-title-1 text-gray-800 hover:bg-gray-100 disabled:text-gray-400"
+          >
+            <Icon name="reset" size={16} className={refreshing ? 'animate-spin' : undefined} /> {refreshing ? 'Reading…' : 'Refresh'}
+          </button>
+          <button
+            type="button"
             onClick={onApplyClick}
             disabled={!dirty || !canOperate || busy}
             title={!canOperate ? 'Supervisor access is needed to operate the machine.' : undefined}
@@ -158,7 +201,7 @@ export function ControlPanelPage() {
               dirty && canOperate ? 'bg-dosing-blue hover:bg-dosing-blue-dark' : 'bg-[#bcd4f7]',
             )}
           >
-            <Icon name="check" size={18} /> Apply
+            <Icon name="check" size={18} /> {busy ? 'Applying…' : 'Apply'}
           </button>
         </div>
       </div>
@@ -169,7 +212,11 @@ export function ControlPanelPage() {
           <div className="flex flex-col gap-[24px]">
             {MODES.filter((m) => canNav('control-panel', 'view', m.id)).map((m) => {
               const selected = mode === m.id;
-              const running = applied.appliedMode === m.id;
+              // Green dot: from the PLC (mode read tags) when any is set; otherwise the last applied mode.
+              const plcModes = applied.plcModes ?? {};
+              const usePlc = Object.values(plcModes).some(Boolean);
+              const fb = plcModes[m.id];
+              const running = usePlc ? !!fb && !fb.error && fb.value != null && Number(fb.value) !== 0 : applied.appliedMode === m.id;
               return (
                 <button
                   key={m.id}
@@ -185,7 +232,8 @@ export function ControlPanelPage() {
                 >
                   <Icon name={selected ? m.iconActive : m.icon} size={20} />
                   <span className="type-title-1">{m.label}</span>
-                  {running && <span className="ml-auto h-3 w-3 rounded-full bg-mode-green" aria-label="currently running" />}
+                  {running && <span className="ml-auto h-3 w-3 rounded-full bg-mode-green" aria-label="currently running" title={usePlc && fb ? `PLC ${fb.tag} = ${fb.value}` : 'Last applied mode'} />}
+                  {usePlc && fb?.error && <span className="ml-auto h-3 w-3 rounded-full bg-red-700" title={`PLC read failed (${fb.tag}): ${fb.error}`} aria-label="PLC read failed" />}
                 </button>
               );
             })}
@@ -225,9 +273,11 @@ export function ControlPanelPage() {
         <div className="border-r border-gray-300 pr-8">
           <h2 className="type-headline-1 text-gray-600">Set Machine Parameters</h2>
           <p className="mt-2 type-body-2 text-gray-500">
-            {applied.overrideUntilText
-              ? `Applied values (temporary) — back to component master at ${applied.overrideUntilText}`
-              : 'Component master values'}
+            {applied.setOnPlc
+              ? 'Values set on the HMI / PLC (read from the machine)'
+              : applied.overrideUntilText
+                ? `Applied values (temporary) — back to component master at ${applied.overrideUntilText}`
+                : 'Component master values'}
           </p>
           <div className="mt-7 flex flex-col gap-[24px]">
             <ParamRow icon="param-component" label="Component Name:">
@@ -254,10 +304,10 @@ export function ControlPanelPage() {
             {mode === 'auto' ? (
               <>
                 <ParamRow icon="param-pouring-time" label="Pouring Time (sec):">
-                  <EditableNumber value={params.pouringTimeSec} onCommit={(v) => setParams({ ...params, pouringTimeSec: v })} label="Pouring time in seconds" min={1} max={300} disabled={!canOperate} />
+                  <EditableNumber value={params.pouringTimeSec} onCommit={(v) => setParams({ ...params, pouringTimeSec: v })} label="Pouring time in seconds" min={applied.limits?.pouringTime.min ?? 0} max={applied.limits?.pouringTime.max ?? 100} disabled={!canOperate} />
                 </ParamRow>
                 <ParamRow icon="param-flow-rate" label="Flow Rate (gms/sec):">
-                  <EditableNumber value={params.flowRateGmsPerSec} onCommit={(v) => setParams({ ...params, flowRateGmsPerSec: v })} label="Flow rate in grams per second" min={0.1} max={50} disabled={!canOperate} />
+                  <EditableNumber value={params.flowRateGmsPerSec} onCommit={(v) => setParams({ ...params, flowRateGmsPerSec: v })} label="Flow rate in grams per second" min={applied.limits?.flowRate.min ?? 0} max={applied.limits?.flowRate.max ?? 100} disabled={!canOperate} />
                 </ParamRow>
               </>
             ) : (
@@ -278,14 +328,28 @@ export function ControlPanelPage() {
             <ParamRow icon="param-weight" label="Inoculant Weight:">
               <span className="type-title-3 font-bold text-gray-800">{round2(params.flowRateGmsPerSec * params.pouringTimeSec)} gms</span>
             </ParamRow>
-            <button
-              type="button"
-              onClick={() => setParams(applied.params)}
-              disabled={!paramsDirty}
-              className={cn('flex h-10 w-[114px] items-center justify-center gap-2 rounded-circle bg-gray-200 type-title-3', paramsDirty ? 'text-gray-800 hover:bg-gray-300' : 'text-gray-400')}
-            >
-              <Icon name="reset" size={15} /> Reset
-            </button>
+            <div className="flex items-center gap-4">
+              <button
+                type="button"
+                onClick={() => setParams(applied.params)}
+                disabled={!paramsDirty}
+                className={cn('flex h-10 w-[114px] items-center justify-center gap-2 rounded-circle bg-gray-200 type-title-3', paramsDirty ? 'text-gray-800 hover:bg-gray-300' : 'text-gray-400')}
+              >
+                <Icon name="reset" size={15} /> Reset
+              </button>
+              <button
+                type="button"
+                onClick={() => void confirmInoculant()}
+                disabled={!canOperate || confirming || paramsDirty}
+                title={paramsDirty ? 'Apply the changed values first, then confirm.' : !canOperate ? 'Supervisor access is needed to operate the machine.' : 'Confirm the inoculant weight to the PLC'}
+                className={cn(
+                  'flex h-10 items-center justify-center gap-2 rounded-circle px-5 type-title-3 text-white',
+                  canOperate && !confirming && !paramsDirty ? 'bg-dosing-blue hover:bg-dosing-blue-dark' : 'bg-[#bcd4f7]',
+                )}
+              >
+                <Icon name="check" size={15} /> {confirming ? 'Confirming…' : 'Confirm Inoculant'}
+              </button>
+            </div>
           </div>
         </div>
 
@@ -333,6 +397,18 @@ export function ControlPanelPage() {
       </section>
 
       <PlcLogsDialog open={logsOpen} onClose={() => setLogsOpen(false)} machineId={machineId} />
+
+      <Modal
+        open={!!confirmedMsg}
+        onClose={() => setConfirmedMsg(null)}
+        title="Inoculant Confirmed"
+        width="sm"
+        footer={<Button variant="primary" onClick={() => setConfirmedMsg(null)}>OK</Button>}
+      >
+        <p className="flex items-center gap-3 type-title-3 text-gray-800">
+          <Icon name="check" size={22} className="text-dose-optimal" /> {confirmedMsg}
+        </p>
+      </Modal>
 
       <ConfirmDialog
         open={confirmOpen}
@@ -391,7 +467,7 @@ function ParamRow({ icon, label, children }: { icon: IconName; label: string; ch
   );
 }
 
-function ManualOpCard({ op, enabled, onToggle }: { op: ManualOperation; enabled: boolean; onToggle: (start: boolean) => void }) {
+function ManualOpCard({ op, enabled, onToggle }: { op: ManualOperation; enabled: boolean; onToggle: (start: boolean) => void | Promise<void> }) {
   const chamber = op.kind === 'chamber';
   const status = chamber ? (op.active ? 'Opened' : 'Closed') : op.active ? 'Started' : 'Stopped';
   const live = op.active && enabled;
@@ -403,9 +479,16 @@ function ManualOpCard({ op, enabled, onToggle }: { op: ManualOperation; enabled:
           <span aria-hidden className={cn('h-3 w-3 flex-none rounded-full', live ? 'bg-running-green' : 'bg-gray-400')} />
           {status}
         </p>
+        {op.feedback && <FeedbackLine fb={op.feedback} chamber={chamber} dim={!enabled} />}
         <div className="mt-[28px] flex justify-center gap-3">
-          <OpButton label={chamber ? 'Open' : 'Start'} enabled={enabled && !op.active} onClick={() => onToggle(true)} />
-          <OpButton label={chamber ? 'Close' : 'Stop'} enabled={enabled && op.active} onClick={() => onToggle(false)} />
+          {op.hold ? (
+            <HoldButton label="Start" enabled={enabled} onToggle={onToggle} />
+          ) : (
+            <>
+              <OpButton label={chamber ? 'Open' : 'Start'} enabled={enabled && !op.active} onClick={() => onToggle(true)} />
+              <OpButton label={chamber ? 'Close' : 'Stop'} enabled={enabled && op.active} onClick={() => onToggle(false)} />
+            </>
+          )}
         </div>
       </div>
       {live && op.elapsedSeconds != null && (
@@ -414,6 +497,72 @@ function ManualOpCard({ op, enabled, onToggle }: { op: ManualOperation; enabled:
         </p>
       )}
     </div>
+  );
+}
+
+/**
+ * Vibrator / Purging: clicking the button sends Start (true); it keeps running while the cursor stays on the
+ * button and sends Stop (false) when the cursor moves off it. Releasing the mouse button does not stop it.
+ * On a touch screen it runs while the finger is on the button (lifting the finger = leaving).
+ */
+function HoldButton({ label, enabled, onToggle }: { label: string; enabled: boolean; onToggle: (start: boolean) => void | Promise<void> }) {
+  const [held, setHeld] = useState(false);
+  const heldRef = useRef(false);
+  /** the Start request; Stop is sent only after it finished, so it can never overtake it */
+  const startReq = useRef<Promise<void>>(Promise.resolve());
+  const toggleRef = useRef(onToggle);
+  toggleRef.current = onToggle;
+  const press = () => {
+    if (!enabled || heldRef.current) return;
+    heldRef.current = true; setHeld(true);
+    startReq.current = Promise.resolve(toggleRef.current(true)).catch(() => undefined);
+  };
+  const release = () => {
+    if (!heldRef.current) return;
+    heldRef.current = false; setHeld(false);
+    void startReq.current.then(() => toggleRef.current(false));
+  };
+  // leaving the page while held must not leave it running
+  useEffect(() => () => release(), []); // eslint-disable-line react-hooks/exhaustive-deps
+  return (
+    <button
+      type="button"
+      disabled={!enabled && !held}
+      onPointerDown={press}
+      onPointerLeave={release}
+      onPointerCancel={release}
+      onBlur={release}
+      onContextMenu={(e) => e.preventDefault()}
+      title="Runs while the cursor is on the button — move off to stop"
+      className={cn(
+        'h-9 min-w-[96px] select-none touch-none rounded-sm px-4 type-title-1',
+        held ? 'bg-running-green text-white' : enabled ? 'bg-gray-800 text-white hover:bg-black' : 'bg-gray-300 text-gray-500',
+      )}
+    >
+      {held ? 'Running…' : label}
+    </button>
+  );
+}
+
+/** PLC feedback (read tag): "PLC: Open (1)" / "PLC: Running (1)", "PLC: Closed (0)", or the read error. */
+function FeedbackLine({ fb, chamber, dim }: { fb: NonNullable<ManualOperation['feedback']>; chamber: boolean; dim: boolean }) {
+  const on = fb.value != null && Number(fb.value) !== 0;
+  const text = fb.error
+    ? 'PLC: read failed'
+    : fb.value == null
+      ? 'PLC: reading…'
+      : `PLC: ${chamber ? (on ? 'Open' : 'Closed') : on ? 'Running' : 'Stopped'} (${round2(Number(fb.value))})`;
+  return (
+    <p
+      title={fb.error ? `${fb.tag}: ${fb.error}` : `Read tag ${fb.tag}`}
+      className={cn(
+        'mt-1 flex items-center justify-center gap-2 type-body-2 font-semibold',
+        fb.error ? 'text-red-700' : dim ? 'text-gray-400' : on ? 'text-dose-optimal' : 'text-gray-600',
+      )}
+    >
+      <span aria-hidden className={cn('h-2 w-2 flex-none rounded-full', fb.error ? 'bg-red-700' : on ? 'bg-running-green' : 'bg-gray-400')} />
+      {text}
+    </p>
   );
 }
 

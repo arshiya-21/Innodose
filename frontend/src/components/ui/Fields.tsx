@@ -42,21 +42,42 @@ export const TextField = forwardRef<HTMLInputElement, TextFieldProps>(function T
 });
 
 /** Date filter with the design-file calendar icon (values bold, as requested by the designer). */
-export function DateField({ value, onChange, label, className, disabled }: { value: string; onChange: (v: string) => void; label?: string; className?: string; disabled?: boolean }) {
+export function DateField({ value, onChange, label, className, disabled, min, max }: { value: string; onChange: (v: string) => void; label?: string; className?: string; disabled?: boolean; min?: string; max?: string }) {
   const id = useId();
+  const ref = useRef<HTMLInputElement>(null);
+  // The native picker button is hidden behind our own icon, so open the calendar explicitly
+  // when the field or the icon is clicked (showPicker: Chrome 99+, Firefox 101+, Safari 16+).
+  const openPicker = () => {
+    const el = ref.current;
+    if (!el || disabled) return;
+    try { el.showPicker?.(); } catch { el.focus(); }
+  };
   return (
     <div className={cn('flex items-center gap-2', className)}>
       {label && <label htmlFor={id} className="type-body-2 text-gray-600">{label}</label>}
       <div className="relative">
         <input
+          ref={ref}
           id={id}
           type="date"
           value={value}
+          min={min}
+          max={max}
           disabled={disabled}
+          onClick={openPicker}
           onChange={(e) => onChange(e.target.value)}
-          className="h-8 w-[150px] rounded-sm border border-gray-300 bg-white px-2 pr-8 text-[14px] font-bold text-gray-800 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-dosing-blue [&::-webkit-calendar-picker-indicator]:opacity-0"
+          className="h-8 w-[150px] rounded-sm border border-gray-300 bg-white px-2 pr-8 text-[14px] font-bold text-gray-800 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-dosing-blue [&::-webkit-calendar-picker-indicator]:hidden"
         />
-        <Icon name="calendar" size={16} className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 text-gray-600" />
+        <button
+          type="button"
+          tabIndex={-1}
+          aria-label={label ? `Open calendar (${label})` : 'Open calendar'}
+          disabled={disabled}
+          onClick={openPicker}
+          className="absolute right-1 top-1/2 flex h-6 w-6 -translate-y-1/2 items-center justify-center text-gray-600"
+        >
+          <Icon name="calendar" size={16} />
+        </button>
       </div>
     </div>
   );
@@ -132,6 +153,8 @@ export function EditableNumber({ value, onCommit, label, min, max, disabled }: E
             if (e.key === 'Enter') { e.preventDefault(); save(); }
             if (e.key === 'Escape') { e.preventDefault(); cancel(); }
           }}
+          // Keep a typed value when the operator moves on (e.g. straight to Apply) without pressing Enter / ✓.
+          onBlur={() => editing && save()}
           onDoubleClick={() => !disabled && setEditing(true)}
           className={cn('min-w-0 flex-1 border-0 bg-transparent text-center text-[16px] font-semibold text-gray-800 outline-none', editing ? 'cursor-text' : 'cursor-default')}
         />

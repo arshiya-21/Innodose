@@ -1,0 +1,38 @@
+INODOSE - INSTALL ON RASPBERRY PI
+=================================
+
+The Pi needs internet during installation.
+
+
+STEP 1 - Copy the file to the gateway
+-------------------------------------
+Copy inodose-0.1.0.zip to the gateway (home folder).
+
+
+STEP 2 - Install
+----------------
+On the Pi (ssh <pi-user>@<PI-IP>), run these lines one by one:
+
+    sudo apt install -y unzip
+    unzip inodose-0.1.0.zip
+    sudo mv inodose-0.1.0 /opt/inodose
+    cd /opt/inodose
+    sudo bash install-raspberry-pi.sh
+
+It asks for the MariaDB password of user "innodose"
+(the same password as for:  sudo mariadb -u innodose -p innodose).
+Type it and press Enter (nothing shows while typing).
+
+Wait 10-20 minutes until it says "Inodose is installed".
+
+
+STEP 3 - Open Inodose
+---------------------
+In a browser on any PC:
+
+    http://<PI-IP>:5173/
+
+    User ID  : inodose
+    Password : inodose@2026
+
+Done.

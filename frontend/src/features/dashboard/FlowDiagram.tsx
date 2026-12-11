@@ -2,7 +2,11 @@ import type { FlowStatus } from '@/api/types';
 import { Pill } from '@/components/ui';
 import machineImg from '@/assets/images/inodose-machine.png';
 
-/** Machine picture with the pouring (amber L-shaped) and dosing (blue) arrows, as in the Figma frame. */
+/**
+ * Machine picture with the pouring (amber L-shaped) and dosing (blue) arrows, as in the Figma frame.
+ *   stopped      : grey arrows, red "Pouring Stopped" / "Dosing Stopped"
+ *   disconnected : the whole picture faded (last known values)
+ */
 export function FlowDiagram({ flow, stopped = false, disconnected = false }: { flow: FlowStatus; stopped?: boolean; disconnected?: boolean }) {
   const pourFill = stopped ? 'var(--color-gray-300)' : 'linear-gradient(90deg,var(--color-flow-pouring-from),var(--color-flow-pouring-to))';
   const pourHead = stopped ? 'var(--color-gray-300)' : 'var(--color-flow-pouring-to)';
@@ -23,10 +27,14 @@ export function FlowDiagram({ flow, stopped = false, disconnected = false }: { f
           fill={pourFill}
           head={pourHead}
           from={stopped ? 'var(--color-gray-300)' : 'var(--color-flow-pouring-from)'}
-          label={flow.pouringLabel}
-          meta={flow.pouringTempC != null && flow.pouringSeconds != null ? [`${flow.pouringTempC} °C`, `${flow.pouringSeconds} sec`] : []}
+          label={stopped ? `${flow.pouringLabel} Stopped` : flow.pouringLabel}
+          meta={[
+            // temperature only when the component master has one (0 = not set)
+            ...(flow.pouringTempC ? [`${flow.pouringTempC} °C`] : []),
+            ...(flow.pouringSeconds != null ? [`${flow.pouringSeconds} sec`] : []),
+          ]}
         />
-        <Arrow kind="dose" bar={177} left={160} fill={dose} head={dose} label={flow.dosingLabel} meta={flow.dosingSeconds == null ? [] : [`${flow.dosingSeconds} sec`]} />
+        <Arrow kind="dose" bar={177} left={160} fill={dose} head={dose} label={stopped ? `${flow.dosingLabel} Stopped` : flow.dosingLabel} meta={flow.dosingSeconds == null ? [] : [`${flow.dosingSeconds} sec`]} />
       </div>
     </div>
   );

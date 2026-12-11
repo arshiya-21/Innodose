@@ -9,8 +9,10 @@ export default defineConfig(({ mode }) => {
   return {
     plugins: [react(), tailwindcss()],
     resolve: { alias: { '@': fileURLToPath(new URL('./src', import.meta.url)) } },
-    // Relative asset paths so the build can be hosted from any sub-folder.
-    base: './',
+    // Absolute asset paths ("/assets/…") so a page opened or refreshed directly at a deep link such as
+    // /configurations/components still loads its files (relative "./assets" broke that: blank page).
+    // The static preview build (mock API, no backend) keeps relative paths; VITE_BASE overrides both.
+    base: env.VITE_BASE || (mode === 'preview' ? './' : '/'),
     server: {
       port: 5173,
       host: true, // listen on the network (not only localhost) so other PCs / the gateway can open it

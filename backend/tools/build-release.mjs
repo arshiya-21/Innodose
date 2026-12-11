@@ -33,7 +33,7 @@ await build({
 console.log('3/5 copying migrations + PLC tool…');
 fs.cpSync(path.join(backend, 'migrations'), path.join(out, 'migrations'), { recursive: true });
 fs.mkdirSync(path.join(out, 'tools'));
-for (const f of ['plc_write.py', 'reset-admin.mjs']) fs.copyFileSync(path.join(backend, 'tools', f), path.join(out, 'tools', f));
+for (const f of ['plc_write.py', 'plc_read.py', 'reset-admin.mjs']) fs.copyFileSync(path.join(backend, 'tools', f), path.join(out, 'tools', f));
 fs.writeFileSync(path.join(out, 'tools', 'requirements.txt'), 'pycomm3\n');
 
 console.log('4/5 installing production dependencies…');

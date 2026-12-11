@@ -11,6 +11,8 @@
  */
 import { Router } from 'express';
 import mysql, { type Pool, type RowDataPacket } from 'mysql2/promise';
+import { tolerateMissingCastingColumns, ACTUAL_DOSE_SQL, UNIQUE_DOSE_SQL } from '../lib/castingColumns.ts';
+import { dayLabels, boxLabel, dayOf } from '../lib/daySeq.ts';
 
 let dataPool: Pool | null = null;
 function getDataPool(): Pool | null {
@@ -22,9 +24,9 @@ function getDataPool(): Pool | null {
     user: process.env.MYSQL_USER ?? 'root',
     password: process.env.MYSQL_PASSWORD ?? '',
     database: process.env.MYSQL_DATA_DATABASE ?? 'inodose_test',
-    waitForConnections: true, connectionLimit: 5,
+    waitForConnections: true, enableKeepAlive: true, keepAliveInitialDelay: 10000, connectionLimit: 5,
   });
-  return dataPool;
+  return tolerateMissingCastingColumns(dataPool);
 }
 
 interface V2Row extends RowDataPacket {
@@ -39,6 +41,8 @@ interface V2Row extends RowDataPacket {
   'PATTERN ID': string | null;
   'COMPONENT ID': string | null;
   'BOX COUNT': number | null;
+  /** measured dose: FLOW RATE_1 + … + FLOW RATE_40 (same value as every other screen) */
+  measured_dose: number | null;
 }
 interface ExpectedRow extends RowDataPacket {
   component_id: string;
@@ -75,21 +79,22 @@ export function castingDetailsRouter() {
     const p = getDataPool();
     if (!p) return res.status(503).json({ error: 'Data store unavailable' });
 
-    const from = String(req.query.from ?? '1970-01-01');
-    const to = String(req.query.to ?? '2999-12-31');
+    const from = (/^\d{4}-\d{2}-\d{2}$/.test(String(req.query.from ?? '')) ? String(req.query.from) : '1970-01-01');
+    const to = (/^\d{4}-\d{2}-\d{2}$/.test(String(req.query.to ?? '')) ? String(req.query.to) : '2999-12-31');
     const componentId = req.query.component ? String(req.query.component) : null;
     const limit = Math.min(500, Math.max(1, Number(req.query.limit ?? 50)));
     const offset = Math.max(0, Number(req.query.offset ?? 0));
 
     const [rows] = await p.query<V2Row[]>(
-      `SELECT id, datetime,
-              \`WEIGHT OF CASTING\`, \`CONTENT OF INOCULANT\`, \`POURING TIME\`,
-              \`WEIGHT OF INOCULANT\`, \`FLOW OF INOCULANT\`,
-              \`HEAT NO\`, \`PATTERN ID\`, \`COMPONENT ID\`, \`BOX COUNT\`
-       FROM innodose_casting_details_v2
-       WHERE datetime BETWEEN ? AND ?
-         AND (? IS NULL OR \`COMPONENT ID\` = ?)
-       ORDER BY datetime DESC
+      `SELECT c.id, c.datetime,
+              c.\`WEIGHT OF CASTING\`, c.\`CONTENT OF INOCULANT\`, c.\`POURING TIME\`,
+              c.\`WEIGHT OF INOCULANT\`, c.\`FLOW OF INOCULANT\`,
+              c.\`HEAT NO\`, c.\`PATTERN ID\`, c.\`COMPONENT ID\`, c.\`BOX COUNT\`,
+              ${ACTUAL_DOSE_SQL} AS measured_dose
+       FROM innodose_casting_details_v2 c
+       WHERE c.datetime BETWEEN ? AND ?
+         AND (? IS NULL OR TRIM(REPLACE(c.\`COMPONENT ID\`, CHAR(0), '')) = TRIM(?))${UNIQUE_DOSE_SQL}
+       ORDER BY c.datetime DESC
        LIMIT ? OFFSET ?`,
       [`${from} 00:00:00`, `${to} 23:59:59`, componentId, componentId, limit, offset],
     );
@@ -109,10 +114,14 @@ export function castingDetailsRouter() {
       for (const e of expected) expectedMap.set(e.component_id, e);
     }
 
+    // box number within its own day (same as the Live Dashboard / Past Records), not BOX COUNT
+    const labels = (await dayLabels(p, rows.map((r) => dayOf(r.datetime)))).v2;
     const shaped = rows.map(r => {
       const cId = r['COMPONENT ID'] ?? '';
       const expected = expectedMap.get(cId);
-      const actualDose = r['WEIGHT OF INOCULANT'];
+      // measured dose (sum of the per-second flow values), like the Live Dashboard / Past Records — not the
+      // WEIGHT OF INOCULANT target
+      const actualDose = r.measured_dose == null ? null : Number(r.measured_dose);
       const expectedDose = expected?.expected_dosage_gms ?? 0;
       const status = expected ? classify(actualDose, expectedDose) : 'Optimal Dose';
       const low = Math.round(expectedDose * 0.95);
@@ -122,9 +131,9 @@ export function castingDetailsRouter() {
         dosingTime: fmtTime(r.datetime),
         dateTime: r.datetime,
         machine: r['PATTERN ID'] ?? '—',
-        boxNo: r['BOX COUNT'] != null ? `B-${r['BOX COUNT']}` : '—',
+        boxNo: boxLabel(labels, r.id),
         status,
-        totalActualDose: actualDose != null ? `${actualDose.toFixed(0)} gms` : '—',
+        totalActualDose: actualDose != null ? `${actualDose.toFixed(2)} gms` : '—',
         totalExpectedDose: expectedDose ? `${low} - ${high} gms` : '—',
         inoculantFlowRate: r['FLOW OF INOCULANT'] != null ? `${r['FLOW OF INOCULANT'].toFixed(1)} gms/sec` : '—',
         inoculantContent: r['CONTENT OF INOCULANT'] != null ? `${r['CONTENT OF INOCULANT'].toFixed(2)} %` : '—',

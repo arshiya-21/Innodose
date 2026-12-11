@@ -1,99 +1,51 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { ApiError, configurationsApi } from '@/api';
 import type { AlertConfig } from '@/api/types';
-import { Button, Checkbox, ErrorBanner, Icon, LoadingBlock, Modal, Select, Table, TableWrap, Td, Th, Tr, useToast } from '@/components/ui';
+import { Button, Checkbox, ErrorBanner, Icon, LoadingBlock, Modal, Table, TableWrap, Td, Th, Tr, useToast } from '@/components/ui';
 import { useAuth } from '@/context/AuthContext';
 import { administrationApi } from '@/api/administration';
 import { useApi } from '@/hooks/useApi';
 
-/** Which tolerance field each alert uses — mirrors backend/src/routes/alertRules.ts (and alert.py). */
-const RULES: Record<string, { field: 'min' | 'max'; hint: string; rule: (v: number) => string; limit: (expected: number, v: number) => string }> = {
-  'Over Dose': {
-    field: 'max',
-    hint: 'Uses Max: % above expected',
-    rule: (v) => `dose is more than ${v}% above expected`,
-    limit: (e, v) => `dose > ${(e * (1 + v / 100)).toFixed(1)} gms`,
-  },
-  'Under Dose': {
-    field: 'max',
-    hint: 'Uses Max: % below expected',
-    rule: (v) => `dose is more than ${v}% below expected`,
-    limit: (e, v) => `dose < ${(e * (1 - v / 100)).toFixed(1)} gms`,
-  },
-  'Pipe Chocked': {
-    field: 'min',
-    hint: 'Uses Min: % of expected (0 = off)',
-    rule: (v) => `dose is below ${v}% of expected`,
-    limit: (e, v) => `dose < ${((e * v) / 100).toFixed(1)} gms`,
-  },
-  'Dose Missed': {
-    field: 'min',
-    hint: 'Uses Min: % of expected (0 = off)',
-    rule: (v) => `dose is below ${v}% of expected, or nothing was dosed`,
-    limit: (e, v) => `dose < ${((e * v) / 100).toFixed(1)} gms`,
-  },
+/**
+ * Which tolerance values each alert uses — mirrors backend/src/routes/alertRules.ts.
+ *   Pipe Chocked / Dose Missed : BOTH — a band of % of expected, Min ≤ % < Max (Max 0 = off)
+ *   Over Dose                  : Max only (% above expected)
+ *   Under Dose                 : Min only (% below expected)
+ *   other alerts               : neither (not calculated from the dose)
+ * A box the alert does not use is shown locked.
+ */
+const RULES: Record<string, { uses: 'band' | 'max' | 'min'; hint: string }> = {
+  'Over Dose': { uses: 'max', hint: 'Uses Max: % above expected' },
+  'Under Dose': { uses: 'min', hint: 'Uses Min: % below expected' },
+  'Pipe Chocked': { uses: 'band', hint: 'Uses Min to Max: % of expected (0 / 0 = off)' },
+  'Dose Missed': { uses: 'band', hint: 'Uses Min to Max: % of expected (0 / 0 = off)' },
 };
+const usesField = (alertType: string, k: 'minTolerance' | 'maxTolerance') => {
+  const r = RULES[alertType];
+  return !!r && (r.uses === 'band' || (r.uses === 'max') === (k === 'maxTolerance'));
+};
+/** A band alert whose Min is not below its Max (and that is switched on). */
+// Min must be below Max. Off = Max 0 with Min 0; a Min with Max 0 (e.g. 40 / 0) is refused, not silently off.
+const badBand = (a: AlertConfig) =>
+  RULES[a.alertType]?.uses === 'band' && ((a.maxTolerance ?? 0) > 0 || (a.minTolerance ?? 0) > 0) && (a.minTolerance ?? 0) >= (a.maxTolerance ?? 0);
 
-/** Pick which table / column the dose is read from (default: innodose_casting_details_v2 → WEIGHT OF INOCULANT). */
-function SourcePicker({ editable }: { editable: boolean }) {
-  const { toast } = useToast();
-  const src = useApi(() => configurationsApi.alertSource(), []);
-  const [table, setTable] = useState('');
-  const [column, setColumn] = useState('');
-  const [busy, setBusy] = useState(false);
-  useEffect(() => {
-    if (src.data) { setTable(src.data.table); setColumn(src.data.column); }
-  }, [src.data]);
-  if (src.error) return <p className="mt-2 text-brand-red">Could not load data sources: {src.error.message}</p>;
-  if (!src.data) return <p className="mt-2 text-gray-500">Loading data sources…</p>;
-
-  const d = src.data;
-  const columns = d.tables.find((t) => t.name === table)?.columns ?? [];
-  const changed = table !== d.table || column !== d.column;
-  const isDefault = table === d.defaults.table && column === d.defaults.column;
-
-  async function save() {
-    setBusy(true);
-    try {
-      await configurationsApi.saveAlertSource({ table, column });
-      src.reload();
-      toast('Alert data source saved.');
-    } catch (e) {
-      toast(e instanceof ApiError ? e.message : 'Could not save.');
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  return (
-    <div className="mt-2 flex flex-wrap items-end gap-4">
-      <div>
-        <span className="block type-label-2 text-gray-600">Table</span>
-        <Select
-          ariaLabel="Source table"
-          value={table}
-          disabled={!editable}
-          className="mt-1 w-[280px]"
-          options={d.tables.map((t) => ({ value: t.name, label: t.name }))}
-          onChange={(t) => { setTable(t); const cols = d.tables.find((x) => x.name === t)?.columns ?? []; setColumn(cols.includes(d.defaults.column) ? d.defaults.column : cols[0] ?? ''); }}
-        />
-      </div>
-      <div>
-        <span className="block type-label-2 text-gray-600">Dose column</span>
-        <Select
-          ariaLabel="Dose column"
-          value={column}
-          disabled={!editable}
-          className="mt-1 w-[260px]"
-          options={columns.map((c) => ({ value: c, label: c }))}
-          onChange={setColumn}
-        />
-      </div>
-      <Button variant="secondary" size="sm" disabled={!editable || !changed || !column} loading={busy} onClick={save}>Save source</Button>
-      <Button variant="secondary" size="sm" disabled={!editable || isDefault} onClick={() => { setTable(d.defaults.table); setColumn(d.defaults.column); }}>Use default</Button>
-    </div>
-  );
+/** What each dose alert fires on, for an expected dose (in gms), with the current values. */
+function describeRule(a: AlertConfig, expected: number): { used: string; rule: string; limit: string } | null {
+  const r = RULES[a.alertType];
+  if (!r) return null;
+  const fmt = (n: number) => `${n.toFixed(1)} gms`;
+  const mx = a.maxTolerance ?? 0;
+  const mn = a.minTolerance ?? 0;
+  if (r.uses === 'max') return { used: `Max = ${mx}%`, rule: `dose is more than ${mx}% above expected`, limit: `dose > ${fmt(expected * (1 + mx / 100))}` };
+  if (r.uses === 'min') return { used: `Min = ${mn}%`, rule: `dose is more than ${mn}% below expected`, limit: `dose < ${fmt(expected * (1 - mn / 100))}` };
+  const used = `Min ${mn}% – Max ${mx}%`;
+  if (mx <= 0) return { used, rule: 'off', limit: '—' };
+  if (mn >= mx) return { used, rule: 'invalid: Min must be lower than Max', limit: '—' };
+  return mn > 0
+    ? { used, rule: `dose is ${mn}% up to ${mx}% of expected`, limit: `${fmt((expected * mn) / 100)} ≤ dose < ${fmt((expected * mx) / 100)}` }
+    : { used, rule: `dose is below ${mx}% of expected (incl. nothing dosed)`, limit: `dose < ${fmt((expected * mx) / 100)}` };
 }
+
 
 function CalcSection({ title, children }: { title: string; children: ReactNode }) {
   return (
@@ -104,27 +56,36 @@ function CalcSection({ title, children }: { title: string; children: ReactNode }
   );
 }
 
-function CalculationPanel({ items, editable }: { items: AlertConfig[]; editable: boolean }) {
+function CalculationPanel({ items }: { items: AlertConfig[]; editable?: boolean }) {
   const [expected, setExpected] = useState(100);
   return (
     <div className="flex flex-col gap-4 type-body-2 text-gray-800">
       <CalcSection title="Where the dose is read from">
-        <p className="text-gray-600">Normally leave this on <b className="text-gray-800">innodose_casting_details_v2 → WEIGHT OF INOCULANT</b>. Only tables with id, datetime, COMPONENT ID and BOX COUNT columns, and numeric columns, are listed.</p>
-        <div className="mt-3"><SourcePicker editable={editable} /></div>
+        <p>
+          Table <b>innodose_casting_details_v2</b>. <b>Actual dose</b> of each box = the <b>total of its flow rates</b>:
+          FLOW RATE_1 + FLOW RATE_2 + … + FLOW RATE_40. WEIGHT OF INOCULANT is not used.
+        </p>
       </CalcSection>
 
       <CalcSection title="How each dose is checked">
-        <p><b>Expected dose</b> comes from the component master. <b>Dose</b> is the value in the column chosen above for the box.</p>
+        <p>
+          <b>Expected dose</b> comes from the component master (Configurations → Components, the box's component).
+          <b> Dose</b> is the flow-rate total above.
+        </p>
         <div className="mt-3 rounded-sm bg-gray-100 px-4 py-3 font-mono text-[13px] leading-6">
+          <p>dose = FLOW RATE_1 + FLOW RATE_2 + … + FLOW RATE_40</p>
           <p>deviation % = (dose − expected) ÷ expected × 100</p>
           <p>% of expected = dose ÷ expected × 100</p>
+          <p className="mt-2 text-gray-600">e.g. expected 30 gms, ±5 %: min 28.5, max 31.5 → dose 29 = no alert, 32 = Over Dose, 28 = Under Dose</p>
         </div>
       </CalcSection>
 
       <CalcSection title="How to edit">
         <ol className="list-decimal space-y-1.5 pl-5">
-          <li>Change the <b>Max</b> box for Over Dose / Under Dose (a ±% band around the expected dose). Default is 5, i.e. ±5%.</li>
-          <li>Change the <b>Min</b> box for Pipe Chocked / Dose Missed (the % of expected below which the alert fires). 0 turns that check off.</li>
+          <li>Over Dose: <b>Max</b> = % above expected. Under Dose: <b>Min</b> = % below expected. Default is 5, i.e. ±5%.</li>
+          <li>Set <b>Min</b> and <b>Max</b> for Pipe Chocked / Dose Missed — the alert fires when the dose is from Min % up to (not including) Max % of expected.
+            Min 0 and Max 0 turns that check off. e.g. Pipe Chocked 0–20, Dose Missed 20–40: below 20% = Pipe Chocked, 20% up to 40% = Dose Missed.</li>
+          <li>Boxes an alert does not use are locked.</li>
           <li>Press <b>Save Changes</b> — new doses use the new values straight away.</li>
         </ol>
       </CalcSection>
@@ -151,16 +112,16 @@ function CalculationPanel({ items, editable }: { items: AlertConfig[]; editable:
             </tr>
           </thead>
           <tbody>
-            {items.filter((a) => RULES[a.alertType]).map((a) => {
-              const r = RULES[a.alertType];
-              const v = (r.field === 'max' ? a.maxTolerance : a.minTolerance) ?? 0;
-              const off = r.field === 'min' && v === 0;
+            {items.map((a) => {
+              const d = describeRule(a, expected);
+              if (!d) return null;
+              const off = !a.enabled || d.rule === 'off';
               return (
                 <tr key={a.id} className="border-b border-gray-200 last:border-0">
                   <td className="px-3 py-2.5 font-medium">{a.alertType}</td>
-                  <td className="px-3 py-2.5">{r.field === 'max' ? 'Max' : 'Min'} = {v}%</td>
-                  <td className="px-3 py-2.5">{off ? <span className="text-gray-500">off</span> : r.rule(v)}</td>
-                  <td className="px-3 py-2.5 font-mono text-[13px]">{off ? '—' : r.limit(expected, v)}</td>
+                  <td className="px-3 py-2.5">{d.used}</td>
+                  <td className="px-3 py-2.5">{off ? <span className="text-gray-500">{a.enabled ? 'off' : 'disabled'}</span> : d.rule}</td>
+                  <td className="px-3 py-2.5 font-mono text-[13px]">{off ? '—' : d.limit}</td>
                 </tr>
               );
             })}
@@ -194,8 +155,10 @@ export function AlertSettingsTab() {
   const [showCalc, setShowCalc] = useState(false);
 
   async function save() {
-    const badOne = items.find((a) => (a.minTolerance ?? 0) > (a.maxTolerance ?? 0));
-    if (badOne) return toast(`${badOne.alertType}: minimum tolerance cannot exceed maximum.`);
+    const neg = items.find((a) => (a.minTolerance ?? 0) < 0 || (a.maxTolerance ?? 0) < 0);
+    if (neg) return toast(`${neg.alertType}: values cannot be negative.`);
+    const bad = items.find(badBand);
+    if (bad) return toast(`${bad.alertType}: Min must be lower than Max (set both to 0 to turn it off).`);
     setBusy(true);
     try {
       q.setData(await configurationsApi.saveAlertConfigs(items));
@@ -287,25 +250,31 @@ export function AlertSettingsTab() {
           </thead>
           <tbody>
             {items.map((a) => {
-              const bad = (a.minTolerance ?? 0) > (a.maxTolerance ?? 0);
-              const field = (k: 'minTolerance' | 'maxTolerance') => (
-                <input
-                  type="number"
-                  step="any"
-                  min={0}
-                  aria-label={`${a.alertType} ${k === 'minTolerance' ? 'minimum' : 'maximum'} tolerance`}
-                  value={a[k] ?? 0}
-                  disabled={!editable}
-                  onChange={(e) => update(a.id, { [k]: Number(e.target.value) })}
-                  className={`h-8 w-28 rounded-sm border bg-white px-2 text-center type-body-2 text-gray-800 disabled:bg-gray-100 disabled:text-gray-500 ${bad ? 'border-brand-red' : 'border-gray-300'}`}
-                />
-              );
+              const r = RULES[a.alertType];
+              const bad = badBand(a);
+              const field = (k: 'minTolerance' | 'maxTolerance') => {
+                // a box the alert does not use is locked (not editable)
+                const used = usesField(a.alertType, k);
+                return (
+                  <input
+                    type="number"
+                    step="any"
+                    min={0}
+                    aria-label={`${a.alertType} ${k === 'minTolerance' ? 'minimum' : 'maximum'} tolerance${used ? '' : ' (not used)'}`}
+                    title={used ? undefined : 'Not used by this alert'}
+                    value={a[k] ?? 0}
+                    disabled={!editable || !used}
+                    onChange={(e) => update(a.id, { [k]: Number(e.target.value) })}
+                    className={`h-8 w-28 rounded-sm border bg-white px-2 text-center type-body-2 text-gray-800 disabled:cursor-not-allowed disabled:bg-gray-100 disabled:text-gray-400 ${bad && used ? 'border-brand-red' : 'border-gray-300'}`}
+                  />
+                );
+              };
               return (
                 <Tr key={`tol-${a.id}`}>
                   <Td align="center" className="whitespace-normal">
                     {a.alertType}
-                    {RULES[a.alertType] && <span className="block type-label-2 text-gray-500">{RULES[a.alertType].hint}</span>}
-                    {bad &&<span className="block type-label-2 text-brand-red">Min cannot exceed max</span>}
+                    <span className="block type-label-2 text-gray-500">{r ? r.hint : 'Not calculated from the dose — no tolerance'}</span>
+                    {bad && <span className="block type-label-2 text-brand-red">Min must be lower than Max</span>}
                   </Td>
                   <Td align="center">{field('minTolerance')}</Td>
                   <Td align="center">{field('maxTolerance')}</Td>

@@ -75,7 +75,7 @@ export function App() {
   useEffect(() => {
     if (config.useMock) return;
     fetch(`${config.apiBaseUrl}/setup/status`).then((r) => r.json()).then((s) => {
-      if (s?.setupRequired && !window.location.hash.startsWith('#/setup')) window.location.hash = '#/setup';
+      if (s?.setupRequired && !window.location.pathname.startsWith('/setup')) window.location.replace('/setup');
     }).catch(() => { /* backend not reachable: leave the normal screens to report it */ });
   }, []);
   return <RouterProvider router={router} />;

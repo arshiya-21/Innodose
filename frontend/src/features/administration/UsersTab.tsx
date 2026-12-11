@@ -37,8 +37,13 @@ export function UsersTab() {
 
   async function removeSelected() {
     if (!confirm(`Delete ${selected.size} user${selected.size > 1 ? 's' : ''}?`)) return;
-    for (const id of selected) await administrationApi.deleteUser(id);
-    await load();
+    try {
+      for (const id of selected) await administrationApi.deleteUser(id);
+      await load();
+    } catch (e) {
+      await load(); // show what was actually deleted, and clear the selection
+      setError(e instanceof ApiError ? e.message : 'Failed to delete user.');
+    }
   }
   async function save() {
     try {

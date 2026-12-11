@@ -375,6 +375,12 @@ route('POST', '/machines/:id/settings', 'Supervisor', ({ params, body, user }) =
   audit(user, 'Settings applied', `${machineName(params.id) ?? params.id}: ${mode}, ${p.componentName}, ${p.pouringTimeSec} sec, ${p.flowRateGmsPerSec} gms/sec`);
   return ok(controlPanelState(params.id));
 });
+route('POST', '/machines/:id/confirm-inoculant', 'Supervisor', ({ params }) => {
+  const p = machineState(params.id).params;
+  const weightGms = Math.round(p.pouringTimeSec * p.flowRateGmsPerSec * 100) / 100;
+  return ok({ ok: true, weightGms, readValue: 1, message: `Inoculant weight confirmed (${weightGms} gms)` });
+});
+
 route('POST', '/machines/:id/manual-operations/:key', 'Supervisor', ({ params, body, user }) => {
   const s = machineState(params.id);
   if (s.appliedMode !== 'manual') return fail(409, 'Manual operations need Manual Mode to be applied first');

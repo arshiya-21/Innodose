@@ -29,10 +29,11 @@ export function Spinner({ className }: { className?: string }) {
   return <span role="status" aria-label="Loading" className={cn('inline-block h-5 w-5 animate-spin rounded-full border-2 border-gray-300 border-t-gray-600', className)} />;
 }
 
-export function LoadingBlock({ className }: { className?: string }) {
+export function LoadingBlock({ className, label }: { className?: string; label?: string }) {
   return (
-    <div className={cn('flex items-center justify-center py-16', className)}>
+    <div role="status" aria-live="polite" className={cn('flex flex-col items-center justify-center gap-3 py-16', className)}>
       <Spinner />
+      {label && <span className="type-body-2 text-gray-600">{label}</span>}
     </div>
   );
 }

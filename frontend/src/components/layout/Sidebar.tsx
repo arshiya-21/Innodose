@@ -3,6 +3,7 @@ import { Icon, type IconName } from '@/components/ui';
 import type { NavKey } from '@/api/administration';
 import { useAuth } from '@/context/AuthContext';
 import { useMachine } from '@/context/MachineContext';
+import { useLiveShift } from '@/hooks/useLiveShift';
 import { cn } from '@/lib/cn';
 import mpmLogo from '@/assets/images/mpm-logo.png';
 import mpmMark from '@/assets/images/mpm-mark.png';
@@ -18,7 +19,7 @@ const NAV: { to: string; nav: NavKey; label: string; icon: IconName; iconActive:
 
 export function Sidebar({ open }: { open: boolean }) {
   const rail = !open;
-  const { shift } = useMachine();
+  const shift = useLiveShift(useMachine().shift); // ticks every second
   const { canNav } = useAuth();
   return (
     <aside

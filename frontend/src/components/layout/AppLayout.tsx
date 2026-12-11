@@ -18,6 +18,10 @@ export function AppLayout() {
             <div key={pathname.split('/')[1]} className="anim-page">
               <Outlet />
             </div>
+            {/* Extra room at the end of every page: on the gateway the browser window can be taller than the screen
+                (the desktop taskbar pushes it down), so the last cards sat below the screen edge and could not be
+                scrolled into view. With this space they can always be scrolled up. */}
+            <div aria-hidden className="h-[40px]" />
           </main>
         </div>
       </div>

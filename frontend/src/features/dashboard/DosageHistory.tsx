@@ -73,12 +73,30 @@ export function DosageHistory({ boxes, onOpen }: { boxes: DosageBox[]; onOpen: (
       measure(el);
     }
   }, [boxes.length]); // eslint-disable-line react-hooks/exhaustive-deps
+  // A normal mouse wheel scrolls up / down: over the strip it moves the boxes sideways instead (until the first / last
+  // box, then the page scrolls on as usual). Native listener: React's onWheel cannot stop the page from scrolling.
+  useLayoutEffect(() => {
+    const el = scroller.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      if (Math.abs(e.deltaY) <= Math.abs(e.deltaX)) return; // sideways wheel / touchpad: the browser handles it
+      const max = el.scrollWidth - el.clientWidth;
+      if (max <= 0) return;
+      const step = e.deltaMode === 1 ? e.deltaY * 32 : e.deltaY; // lines -> px
+      if ((step < 0 && el.scrollLeft <= 0) || (step > 0 && el.scrollLeft >= max - 1)) return;
+      e.preventDefault();
+      el.scrollLeft += step;
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, []);
   const mask = `linear-gradient(to right, ${fade.left ? 'transparent 0, #000 48px' : '#000 0'}, ${fade.right ? '#000 calc(100% - 48px), transparent 100%' : '#000 100%'})`;
   return (
-    // Invisible head-room above the strip so tooltips are not clipped by the horizontal scroller.
+    // Tooltips are portalled to <body>, so the strip needs no head-room and takes the mouse / touch itself
+    // (it used to be pointer-events-none, which made its scrollbar impossible to drag).
     <div className="flow-root">
       <div
-        className="pointer-events-none -mt-[112px] overflow-x-auto pb-2 pt-[112px] scroll-thin"
+        className="overflow-x-auto overscroll-x-contain pb-2 scroll-thin"
         style={{ scrollbarColor: '#b3b3b3 transparent', scrollbarWidth: 'thin', WebkitMaskImage: mask, maskImage: mask }}
         onScroll={(e) => { measure(e.currentTarget); onScrollEnd(e.currentTarget); }}
         ref={(el) => {
@@ -89,7 +107,7 @@ export function DosageHistory({ boxes, onOpen }: { boxes: DosageBox[]; onOpen: (
         <div
           // min-h reserves space for the boxes so the layout doesn't jump when they arrive; 140 + 8 (pb-2) = 148 px
           // makes the stat cards end level with the bottom of the Alerts panel (16 + 148 + 24 + 95 = 16 + 267).
-          className="pointer-events-auto grid min-h-[140px] w-max grid-flow-col content-start gap-x-2 gap-y-3"
+          className="grid min-h-[140px] w-max grid-flow-col content-start gap-x-2 gap-y-3"
           style={{ gridTemplateRows: `repeat(${ROWS}, 32px)`, gridAutoColumns: '72px' }}
         >
           {/* Oldest first, filled down each column of 3: B-1 B-2 B-3 | B-4 B-5 B-6 | … */}
@@ -136,7 +154,7 @@ export function DosageHistory({ boxes, onOpen }: { boxes: DosageBox[]; onOpen: (
                             <p className="type-title-1" style={{ color: HEADING[label] ?? '#fff' }}>{label}</p>
                             <p className="mt-2.5 type-label-2 text-white/80">{b.component}</p>
                             <p className="mt-2.5 type-body-1 text-white">
-                              {b.actualGms} gms <span className="type-body-2 text-white/60">({b.expectedMinGms} - {b.expectedMaxGms} gms)</span>
+                              {Number(b.actualGms).toFixed(2)} gms <span className="type-body-2 text-white/60">({b.expectedMinGms} - {b.expectedMaxGms} gms)</span>
                             </p>
                           </div>
                         </div>,

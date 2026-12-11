@@ -34,8 +34,9 @@ export function BoxDetailDialog({ machineId, boxId, onNavigate, onClose }: { mac
   if (!boxId) return null;
   const d = data && (data.id ?? data.boxNo) === boxId ? data : undefined;
   return createPortal(
-    <div className="anim-fade fixed inset-0 z-[200] flex items-center justify-center bg-[rgba(17,17,17,0.35)] p-6" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div role="dialog" aria-modal="true" aria-label="Box details" className="anim-pop flex h-[min(900px,calc(100vh-48px))] w-[min(1664px,100%)] flex-col overflow-hidden rounded-dialog bg-white text-gray-800 shadow-[0_16px_48px_rgba(0,0,0,0.25)]">
+    <div className="anim-fade fixed inset-0 z-[200] flex items-center justify-center bg-[rgba(17,17,17,0.35)] px-6 pb-[40px] pt-6" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
+      {/* height from the overlay (not vh, which is not zoomed with the app); bottom space for a window below the screen edge */}
+      <div role="dialog" aria-modal="true" aria-label="Box details" className="anim-pop flex h-full max-h-[900px] w-[min(1664px,100%)] flex-col overflow-hidden rounded-dialog bg-white text-gray-800 shadow-[0_16px_48px_rgba(0,0,0,0.25)]">
         <header className="grid grid-cols-[1fr_auto_1fr] items-center border-b border-gray-200 px-[16px] py-[14px]">
           <h2 className="m-0 text-[20px] font-bold tracking-[-0.01em]">{d?.component ?? ''}</h2>
           <div className="flex items-center gap-[56px]">
@@ -108,7 +109,7 @@ function Body({ d }: { d: BoxDetail }) {
           { h: 'STATUS', v: d.status, cls: st.text },
           { h: 'TIME', v: d.shiftLabel },
           { h: 'DOSING TIME', v: d.dosingTime },
-          { h: 'TOTAL ACTUAL DOSE', v: `${d.totalActualDose} gms` },
+          { h: 'TOTAL ACTUAL DOSE', v: `${Number(d.totalActualDose).toFixed(2)} gms` },
           { h: 'TOTAL EXPECTED DOSE', v: d.expectedMin != null ? `${d.expectedMin} - ${d.expectedMax} gms` : '—' },
           { h: 'INOCULANT FLOW-RATE (SETPOINT)', v: d.flowRate },
           { h: 'INOCULANT CONTENT', v: d.inoculantContent },
@@ -160,10 +161,19 @@ function StepSvg({ d, color, W, H }: { d: BoxDetail; color: string; W: number; H
     );
   }
   const pts = d.points;
-  const top = Math.max(d.expectedMax ?? 0, d.totalActualDose) * 1.2;
-  const step = top > 150 ? 30 : 15;
+  const top = Math.max(d.expectedMax ?? 0, d.totalActualDose, 10) * 1.2;
+  // "nice" Y step (1 / 2 / 5 × 10ⁿ) for ~6 gridlines, whatever the dose (80 g or 2100 g)
+  const rough = top / 6;
+  const mag = Math.pow(10, Math.floor(Math.log10(rough)));
+  const step = [1, 2, 5, 10].map((m) => m * mag).find((s) => s >= rough) ?? 10 * mag;
   const ymax = Math.ceil(top / step) * step;
   const n = pts.length, slots = n + 1;
+  // Long pours (e.g. 40 s): label every k-th second so the time labels (~64 px each) never overlap
+  const slotW = iw / slots;
+  const xEvery = Math.max(1, Math.ceil(72 / slotW));
+  // value labels above the steps: at most one per ~56 px (the last value is always shown)
+  const vEvery = Math.max(1, Math.ceil(56 / slotW));
+  const fmtV = (v: number) => (Number.isInteger(v) ? String(v) : v.toFixed(2));
   const X = (i: number) => L + (iw * (i + 0.35)) / slots;
   const Y = (v: number) => T + ih * (1 - v / ymax);
   let line = `M${X(0)},${Y(pts[0])}`;
@@ -184,8 +194,10 @@ function StepSvg({ d, color, W, H }: { d: BoxDetail; color: string; W: number; H
       ))}
       {Array.from({ length: n + 1 }, (_, i) => (
         <g key={i}>
-          <line x1={X(i)} x2={X(i)} y1={T} y2={T + ih} stroke="#e6e6e6" />
-          <text x={X(i)} y={T + ih + 22} textAnchor="middle" fontSize={12} fill="#444">{hms(d.startSecond + i)}</text>
+          <line x1={X(i)} x2={X(i)} y1={T} y2={T + ih} stroke={i % xEvery === 0 ? '#e6e6e6' : '#f3f3f3'} />
+          {i % xEvery === 0 && (
+            <text x={X(i)} y={T + ih + 22} textAnchor="middle" fontSize={12} fill="#444">{hms(d.startSecond + i)}</text>
+          )}
         </g>
       ))}
       {d.expectedMin != null && d.expectedMax != null && (
@@ -198,9 +210,9 @@ function StepSvg({ d, color, W, H }: { d: BoxDetail; color: string; W: number; H
       <path d={area} fill="#d9d9d9" fillOpacity={0.45} />
       <path d={line} fill="none" stroke="#2c2c2c" strokeWidth={1.5} />
       {pts.map((v, i) =>
-        i > 0 && (v !== pts[i - 1] || i === n - 1) ? (
+        i > 0 && (i === n - 1 || (v !== pts[i - 1] && i % vEvery === 0 && n - 1 - i >= vEvery)) ? (
           <text key={i} x={X(i) + (i === n - 1 ? 12 : -6)} y={Y(v) - 8} textAnchor={i === n - 1 ? 'start' : 'end'} fontSize={i === n - 1 ? 13 : 12} fontWeight={i === n - 1 ? 700 : 400} fill={i === n - 1 ? color : '#2c2c2c'}>
-            {v}
+            {fmtV(v)}
           </text>
         ) : null,
       )}

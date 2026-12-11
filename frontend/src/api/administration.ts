@@ -74,10 +74,26 @@ export interface DbDetails {
 
 /** Allen-Bradley SLC tag per manual operation: write openValue to openTag to Open/Start, closeValue to closeTag to Close/Stop. */
 export type PlcDataType = 'boolean' | 'integer' | 'float';
-export interface PlcTag { key: string; label: string; /** how values are written; boolean by default */ dataType: PlcDataType; openTag: string; openValue: number; closeTag: string; closeValue: number }
-/** Auto Mode setpoint: the applied value is written to `tag` on Control Panel Apply. */
-export interface PlcSetpointTag { tag: string; dataType: PlcDataType }
-export interface PlcSetpoints { pouringTime: PlcSetpointTag; flowRate: PlcSetpointTag }
+export interface PlcTag {
+  key: string; label: string; /** how values are written; boolean by default */ dataType: PlcDataType;
+  openTag: string; openValue: number; /** chambers: pulse length, sec (default 2) */ openIntervalSec?: number;
+  closeTag: string; closeValue: number; closeIntervalSec?: number;
+  /** status feedback read from the PLC */ readTag?: string;
+}
+/** Auto Mode setpoint: the applied value is written to `tag` on Control Panel Apply; then intervalSec is waited (default 2). */
+export interface PlcSetpointTag {
+  tag: string; /** where the PLC reports the value back */ readTag: string; dataType: PlcDataType; intervalSec: number;
+  /** allowed range in the Control Panel (default 0 – 100) */
+  min: number; max: number;
+}
+export type PlcModeKey = 'auto' | 'manual' | 'joystick';
+/** Operating mode tag: on Apply the chosen mode's tag gets onValue, then 0 after intervalSec (default 2). */
+export interface PlcModeTag { tag: string; readTag: string; dataType: PlcDataType; onValue: number; offValue: number; intervalSec: number }
+/** Confirm Inoculant button: `value` is written to `tag`, then `readTag` is read back. */
+export interface PlcConfirmTag { tag: string; readTag: string; dataType: PlcDataType; value: number }
+/** Manual / Joystick dose logging: dose runs while triggerTag (B3:75/15) is TRUE; weight / flow sampled every second. */
+export interface PlcDoseLogTags { triggerTag: string; weightTag: string; weightType: PlcDataType; flowTag: string; flowType: PlcDataType; /** current day dose number, integer (N7:20) */ dayDoseTag: string }
+export interface PlcSetpoints { pouringTime: PlcSetpointTag; flowRate: PlcSetpointTag; modes: Record<PlcModeKey, PlcModeTag>; confirmInoculant: PlcConfirmTag; doseLog: PlcDoseLogTags }
 export interface PlcConfig { ip: string; tags: PlcTag[]; setpoints: PlcSetpoints }
 
 /** One Control Panel Apply: new values, previous values (shown in brackets), who/when, PLC result. */
@@ -142,6 +158,9 @@ export const administrationApi = {
 
   getPlcConfig: () => api.get<PlcConfig>('/administration/plc-config'),
   savePlcConfig: (body: PlcConfig) => api.put<PlcConfig>('/administration/plc-config', body),
+  /** Read button: read one tag from the PLC now. */
+  readPlcTag: (body: { ip: string; tag: string; dataType: PlcDataType }) =>
+    api.post<{ ok: boolean; tag: string; value: number | null; message: string }>('/administration/plc-config/read', body),
   testPlcWrite: (body: { ip: string; tag: string; value: number; dataType: PlcDataType }) =>
     api.post<{ ok: boolean; message: string }>('/administration/plc-config/test', body),
   /** PLC change log; pass a machine id to see one machine only. */

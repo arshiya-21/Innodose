@@ -6,7 +6,36 @@ import { Router, type Request } from 'express';
 import mysql, { type Pool, type RowDataPacket } from 'mysql2/promise';
 import type { AdminStore } from '../admin/types.ts';
 import { tolFor, type TolMap } from './alertRules.ts';
+
 import { DEFAULT_SOURCE, getAlertSource, listSourceOptions, saveAlertSource } from './alertSource.ts';
+import { log as rootLog } from '../lib/logger.ts';
+
+const alertLog = rootLog.child('alerts');
+
+/**
+ * The alert tables on a plant database can be older than our migrations, with narrower text columns
+ * (e.g. alert_type VARCHAR(50), too short for "Warning Volume of Inoculant in Intermediate Chamber").
+ * Before saving, widen any CHAR/VARCHAR column of these tables that is shorter than needed. Keeps NULL / NOT NULL.
+ */
+const MIN_WIDTH: Record<string, number> = { email: 255 };
+let alertColumnsChecked = false;
+async function ensureAlertColumns(p: Pool): Promise<void> {
+  if (alertColumnsChecked) return;
+  const [cols] = await p.query<RowDataPacket[]>(
+    `SELECT table_name AS t, column_name AS c, data_type AS dt, character_maximum_length AS len, is_nullable AS n, column_default AS d
+       FROM information_schema.columns
+      WHERE table_schema = DATABASE() AND table_name IN ('alert_config', 'alert_tolerances', 'alert_users')
+        AND data_type IN ('char', 'varchar')`,
+  );
+  for (const col of cols) {
+    const need = MIN_WIDTH[String(col.c)] ?? 100;
+    if (Number(col.len) >= need) continue;
+    const sql = `ALTER TABLE \`${String(col.t)}\` MODIFY \`${String(col.c)}\` VARCHAR(${need}) ${col.n === 'YES' ? 'NULL' : 'NOT NULL'}${col.d != null && String(col.d).toUpperCase() !== 'NULL' ? ' DEFAULT ' + mysql.escape(String(col.d).replace(/^'(.*)'$/, '$1')) : ''}`;
+    await p.query(sql);
+    alertLog.info(`widened ${col.t}.${col.c} from ${col.len} to ${need} characters`);
+  }
+  alertColumnsChecked = true;
+}
 
 async function usernameFrom(req: Request, store?: AdminStore): Promise<string | null> {
   if (!store) return null;
@@ -28,7 +57,7 @@ function getPool(): Pool | null {
     user: process.env.MYSQL_USER ?? 'root',
     password: process.env.MYSQL_PASSWORD ?? '',
     database: process.env.MYSQL_DATABASE ?? 'inodose_test',
-    waitForConnections: true, connectionLimit: 5,
+    waitForConnections: true, enableKeepAlive: true, keepAliveInitialDelay: 10000, connectionLimit: 5,
   });
   return pool;
 }
@@ -172,6 +201,11 @@ export function alertsRouter(adminStore?: AdminStore) {
     const body = req.body;
     if (!Array.isArray(body)) return res.status(400).json({ error: 'Expected an array of alert configs' });
     const who = await usernameFrom(req, adminStore);
+    try {
+      await ensureAlertColumns(p);
+    } catch (e) {
+      alertLog.error(`could not widen alert columns: ${(e as Error).message}`);
+    }
     const conn = await p.getConnection();
     try {
       await conn.beginTransaction();
@@ -183,7 +217,13 @@ export function alertsRouter(adminStore?: AdminStore) {
           [item.alertType, item.enabled ? 1 : 0, who],
         );
         if (Number.isFinite(Number(item.minTolerance)) && Number.isFinite(Number(item.maxTolerance))) {
-          if (Number(item.minTolerance) > Number(item.maxTolerance)) throw new Error(`${item.alertType}: min tolerance cannot exceed max`);
+          // Pipe Chocked / Dose Missed use Min AND Max as a band, so Min must be below Max (Max 0 = off).
+          // Over/Under Dose use only Max and the fault alerts neither, so they are not compared.
+          const band = item.alertType === 'Pipe Chocked' || item.alertType === 'Dose Missed';
+          if (Number(item.minTolerance) < 0 || Number(item.maxTolerance) < 0) throw new Error(`${item.alertType}: values cannot be negative`);
+          if (band && (Number(item.maxTolerance) > 0 || Number(item.minTolerance) > 0) && Number(item.minTolerance) >= Number(item.maxTolerance)) {
+            throw new Error(`${item.alertType}: Min must be lower than Max (set both to 0 to turn it off)`);
+          }
           await conn.query(
             `INSERT INTO alert_tolerances (alert_type, min_tolerance, max_tolerance) VALUES (?, ?, ?)
              ON DUPLICATE KEY UPDATE min_tolerance = VALUES(min_tolerance), max_tolerance = VALUES(max_tolerance)`,
@@ -202,6 +242,7 @@ export function alertsRouter(adminStore?: AdminStore) {
       await conn.commit();
     } catch (e) {
       await conn.rollback();
+      alertLog.error(`saving alert settings failed: ${(e as Error).message}`);
       return res.status(500).json({ error: (e as Error).message });
     } finally {
       conn.release();

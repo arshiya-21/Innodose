@@ -88,25 +88,26 @@ export interface LiveAlert {
 }
 
 /* -------------------------- Dashboard --------------------------- */
+/** null = no data / column not available: the dashboard shows "NA". */
 export interface ProductionSummary {
-  bunchWeight: number;
+  bunchWeight: number | null;
   bunchWeightUnit: string;
-  targetPouringTime: number;
+  targetPouringTime: number | null;
   targetPouringTimeUnit: string;
-  targetPouringTempMin: number;
-  targetPouringTempMax: number;
+  targetPouringTempMin: number | null;
+  targetPouringTempMax: number | null;
   targetPouringTempUnit: string;
-  ladle: string;
-  heat: string;
-  grade: string;
-  currentComponent: string;
+  ladle: string | null;
+  heat: string | null;
+  grade: string | null;
+  currentComponent: string | null;
 }
 
 export interface InoculationStatus {
-  flowRateSetpoint: number;
-  totalExpectedDose: number;
+  flowRateSetpoint: number | null;
+  totalExpectedDose: number | null;
   tolerancePercent: number;
-  totalActualDose: number;
+  totalActualDose: number | null;
   dosingStatus: 'In progress' | 'Stopped';
   mode: MachineMode;
   liveConnection: boolean;
@@ -154,12 +155,17 @@ export interface CumulativeSeries {
 
 export interface AcrossMoldsBar {
   boxNo: string;
+  /** bar value: grams, or seconds when the series unit is 'sec' */
   grams: number;
+  /** Manual / Joystick (unit 'sec'): the dosed weight of the box */
+  doseGms?: number;
   state: BoxState;
 }
 
 export interface AcrossMoldsSeries {
   component: string;
+  /** 'sec' (Manual / Joystick Mode on the Live Dashboard): bar values are dosing seconds, not grams */
+  unit?: 'gms' | 'sec';
   bars: AcrossMoldsBar[];
   tolerance: { min: number; max: number };
 }
@@ -227,6 +233,10 @@ export interface ManualOperation {
   key: ManualOpKey;
   label: string;
   kind: 'chamber' | 'motor';
+  /** hold-to-run (Vibrator): one Start button, runs only while pressed */
+  hold?: boolean;
+  /** PLC feedback from the read tag (null when no read tag is set in PLC Details) */
+  feedback?: { tag: string; value: number | null; error: string | null } | null;
   active: boolean;
   /** seconds since the operation started (null when inactive), at response time */
   elapsedSeconds: number | null;
@@ -247,6 +257,12 @@ export interface ControlPanelState {
   overrideUntil?: string | null;
   /** same, as "13-11-2026 14:30" in the plant timezone */
   overrideUntilText?: string | null;
+  /** true = pouring time / flow rate were changed on the HMI / PLC (read back from its tags) */
+  setOnPlc?: boolean;
+  /** allowed ranges for pouring time (sec) / flow rate (gms/sec), set in Administration → PLC Details */
+  limits?: { pouringTime: { min: number; max: number }; flowRate: { min: number; max: number } };
+  /** operating mode feedback from each mode's read tag (null = no read tag set for that mode) */
+  plcModes?: Partial<Record<MachineMode, { tag: string; value: number | null; error: string | null } | null>>;
 }
 
 export interface ApplySettingsRequest {

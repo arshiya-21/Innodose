@@ -24,6 +24,7 @@ import { alertsRouter } from './routes/alerts.ts';
 import fs from 'node:fs';
 import { log } from './lib/logger.ts';
 import { startAlertMailer } from './routes/alertMailer.ts';
+import { startAutoComponents } from './lib/autoComponents.ts';
 import { ensureDesktopShortcut } from './lib/desktopShortcut.ts';
 import { needsSetup, runSetupMode } from './setup.ts';
 
@@ -124,8 +125,18 @@ async function main() {
   const spaIndex = path.join(spaDir, 'index.html');
   const hasSpa = fs.existsSync(spaIndex);
   if (hasSpa) {
-    app.use(express.static(spaDir));
-    app.get('*', (_req, res) => res.sendFile(spaIndex));
+    // index.html is never cached, so after an update every browser loads the new screens straight away
+    // (the JS / CSS files have a hash in their name, so they can be cached for good).
+    app.use(express.static(spaDir, {
+      setHeaders: (res, file) => {
+        if (file.endsWith('index.html')) res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+        else if (/[\\/]assets[\\/]/.test(file)) res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+      },
+    }));
+    app.get('*', (_req, res) => {
+      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+      res.sendFile(spaIndex);
+    });
   } else {
     app.get('/', (_req, res) => res.status(200).send(
       '<p>Backend running. Frontend dev server is on <a href="http://localhost:5173">http://localhost:5173</a>, ' +
@@ -145,6 +156,7 @@ async function main() {
     const driver = process.env.DB_DRIVER ?? 'mock';
     const admin = process.env.ADMIN_DRIVER ?? 'memory';
     startAlertMailer();
+    startAutoComponents(); // component master: add components that appear in the dose data
     void ensureDesktopShortcut(port, hasSpa);
     log.info(`backend ready on http://localhost:${port} (data: ${driver}, admin: ${admin})`);
   });

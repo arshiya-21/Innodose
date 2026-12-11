@@ -151,8 +151,8 @@ export const defaultParams: MachineParams = { componentName: 'C.I. ADAPTER 2” 
 export const manualOps: ManualOperation[] = [
   { key: 'mixingChamber', label: 'Mixing Chamber', kind: 'chamber', active: false, elapsedSeconds: null, startedAt: null },
   { key: 'intermediateChamber', label: 'Intermediate Chamber', kind: 'chamber', active: false, elapsedSeconds: null, startedAt: null },
-  { key: 'purging', label: 'Purging', kind: 'motor', active: false, elapsedSeconds: null, startedAt: null },
-  { key: 'vibrator', label: 'Vibrator', kind: 'motor', active: false, elapsedSeconds: null, startedAt: null },
+  { key: 'purging', label: 'Purging', kind: 'motor', hold: true, active: false, elapsedSeconds: null, startedAt: null },
+  { key: 'vibrator', label: 'Vibrator', kind: 'motor', hold: true, active: false, elapsedSeconds: null, startedAt: null },
 ];
 
 const doseTemplate = { inoculantFlowRate: '4 gms/sec', inoculantContent: '0.16 %', bunchWeight: '50 kg', pouringTime: '22 sec', pouringTarget: 'Target - 20' };

@@ -13,7 +13,8 @@ import mysql, { type Pool, type RowDataPacket } from 'mysql2/promise';
 import type { AdminStore } from '../admin/store.ts';
 import { requireAuthV1 } from './authV1.ts';
 import { classifyDose, isSettled, type TolMap } from './alertRules.ts';
-import { getAlertSource, q } from './alertSource.ts';
+import { getAlertSource, actualDoseSql, autoModeOnlySql, q } from './alertSource.ts';
+import { daySeqMap, boxLabel, dayOf } from '../lib/daySeq.ts';
 
 let pool: Pool | null = null;
 function getPool(): Pool | null {
@@ -25,7 +26,7 @@ function getPool(): Pool | null {
     user: process.env.MYSQL_USER ?? 'root',
     password: process.env.MYSQL_PASSWORD ?? '',
     database: process.env.MYSQL_DATABASE ?? 'inodose_test',
-    waitForConnections: true, connectionLimit: 5,
+    waitForConnections: true, enableKeepAlive: true, keepAliveInitialDelay: 10000, connectionLimit: 5,
     dateStrings: true,
   });
   return pool;
@@ -46,7 +47,7 @@ function shiftFor(d: Date): string {
   return h >= 7 && h < 15 ? 'Shift A' : 'Shift B';
 }
 
-/** The plant's timezone for what people read on screen (the database itself stores UTC). Override with PLANT_TZ. */
+/** The plant's timezone for the clock on screen. Override with PLANT_TZ. */
 const PLANT_TZ = process.env.PLANT_TZ || 'Asia/Kolkata';
 /** Wall-clock parts of an instant in the plant timezone. */
 function plantParts(d: Date) {
@@ -56,8 +57,18 @@ function plantParts(d: Date) {
   ) as Record<string, string>;
   return { h: Number(p.hour), mi: Number(p.minute), s: Number(p.second), day: Number(p.day), mon: Number(p.month) - 1, y: Number(p.year) };
 }
-/** A stored "YYYY-MM-DD HH:MM:SS" (UTC) -> HH:MM:SS in the plant timezone. */
+/**
+ * Time of a stored dose for the alerts, as HH:MM:SS.
+ * Default: the machine's data logger stores plant (local) time, so the stored time is shown as it is — the same as
+ * the Live Dashboard and Past Records. Only when DB_TIME_UTC=1 (a database that stores UTC) is it converted to PLANT_TZ.
+ */
+const DB_TIME_UTC = process.env.DB_TIME_UTC === '1';
 function storedToPlantTime(v: string | Date): string {
+  if (!DB_TIME_UTC) {
+    if (v instanceof Date) return Number.isNaN(v.getTime()) ? '' : `${pad2(v.getHours())}:${pad2(v.getMinutes())}:${pad2(v.getSeconds())}`;
+    const m = /(\d{2}):(\d{2}):(\d{2})/.exec(String(v));
+    return m ? `${m[1]}:${m[2]}:${m[3]}` : '';
+  }
   const d = v instanceof Date ? v : new Date(`${String(v).replace(' ', 'T')}Z`);
   if (Number.isNaN(d.getTime())) return '';
   const t = plantParts(d);
@@ -246,6 +257,8 @@ export function v1CommonRouter(store: AdminStore) {
 
     const today = localDate();
     const src = await getAlertSource(p); // validated table + dose column (default: casting_details_v2 / WEIGHT OF INOCULANT)
+    const dose = await actualDoseSql(p, src); // measured: sum of FLOW RATE_n when present
+    const autoOnly = await autoModeOnlySql(p, src); // alerts for Auto Mode doses only (no Manual / Joystick)
     const [rows] = await p.query<CastingAlertRow[]>(
       `SELECT c.id,
               c.datetime,
@@ -253,17 +266,19 @@ export function v1CommonRouter(store: AdminStore) {
               c.\`COMPONENT ID\`        AS component_id,
               c.\`POURING TIME\`        AS pouring_time,
               m.pouring_time_sec       AS target_pour,
-              c.${q(src.column)}       AS weight_of_inoculant,
+              ${dose}       AS weight_of_inoculant,
               m.expected_dosage_gms    AS expected_dosage_gms
          FROM ${q(src.table)} c
-         LEFT JOIN components m ON m.component_id = c.\`COMPONENT ID\`
-        WHERE DATE(c.datetime) = ?
+         LEFT JOIN components m ON m.component_id = TRIM(REPLACE(c.\`COMPONENT ID\`, CHAR(0), ''))
+        WHERE DATE(c.datetime) = ?${autoOnly}
         ORDER BY c.datetime DESC
         LIMIT 100`,
       [today],
     );
 
     const rules = await loadAlertRules(p);
+    // box number = number of the box among today's doses (same as the Live Dashboard)
+    const seq = src.table === 'innodose_casting_details_v2' ? await daySeqMap(p, [today]) : null;
     const out = rows
       .filter(r => isSettled(r.datetime, Math.max(Number((r as { pouring_time?: number | null }).pouring_time ?? 0), Number((r as { target_pour?: number | null }).target_pour ?? 0)))) // no alarm while a box is still being dosed
       .map(r => ({ row: r, type: classifyDose(r.weight_of_inoculant, r.expected_dosage_gms, rules.tols, rules.enabled) }))
@@ -275,7 +290,7 @@ export function v1CommonRouter(store: AdminStore) {
         return {
           id,
           time: storedToPlantTime(row.datetime),
-          boxNo: row.box_count != null ? `B-${row.box_count}` : '—',
+          boxNo: seq?.has(Number(row.id)) ? boxLabel(seq, row.id) : row.box_count != null ? `B-${row.box_count}` : '—',
           type: type!,
           acknowledged: ackedAlerts.has(`${today}:${id}`),
         };
@@ -295,13 +310,14 @@ export function v1CommonRouter(store: AdminStore) {
 
     const numericId = Number(String(req.params.id).replace(/^a/, ''));
     const src = await getAlertSource(p);
+    const dose = await actualDoseSql(p, src);
     const [rows] = await p.query<CastingAlertRow[]>(
       `SELECT c.id, c.datetime, c.\`BOX COUNT\` AS box_count,
               c.\`COMPONENT ID\` AS component_id,
-              c.${q(src.column)} AS weight_of_inoculant,
+              ${dose} AS weight_of_inoculant,
               m.expected_dosage_gms AS expected_dosage_gms
          FROM ${q(src.table)} c
-         LEFT JOIN components m ON m.component_id = c.\`COMPONENT ID\`
+         LEFT JOIN components m ON m.component_id = TRIM(REPLACE(c.\`COMPONENT ID\`, CHAR(0), ''))
         WHERE c.id = ? LIMIT 1`,
       [numericId],
     );
@@ -310,10 +326,11 @@ export function v1CommonRouter(store: AdminStore) {
     const t = new Date(row.datetime);
     const rules = await loadAlertRules(p);
     const type = classifyDose(row.weight_of_inoculant, row.expected_dosage_gms, rules.tols, rules.enabled) ?? 'Dose Miss';
+    const seq = src.table === 'innodose_casting_details_v2' ? await daySeqMap(p, [dayOf(row.datetime)]) : null;
     res.json({
       id: req.params.id,
       time: storedToPlantTime(row.datetime),
-      boxNo: row.box_count != null ? `B-${row.box_count}` : '—',
+      boxNo: seq?.has(Number(row.id)) ? boxLabel(seq, row.id) : row.box_count != null ? `B-${row.box_count}` : '—',
       type,
       acknowledged: true,
     });

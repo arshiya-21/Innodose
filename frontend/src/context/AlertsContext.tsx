@@ -3,6 +3,7 @@ import { commonApi } from '@/api';
 import type { LiveAlert } from '@/api/types';
 import { config } from '@/config';
 import { useApi } from '@/hooks/useApi';
+import { useToast } from '@/components/ui';
 
 interface AlertsValue {
   alerts: LiveAlert[];
@@ -16,6 +17,7 @@ const AlertsContext = createContext<AlertsValue | null>(null);
 const BANNER_MS = 60_000;
 
 export function AlertsProvider({ children }: { children: ReactNode }) {
+  const { toast } = useToast();
   const { data, setData } = useApi(() => commonApi.liveAlerts(), [], { pollMs: config.pollIntervalMs });
   const alerts = useMemo(() => data ?? [], [data]);
   const unacknowledged = useMemo(() => alerts.filter((a) => !a.acknowledged), [alerts]);
@@ -31,10 +33,15 @@ export function AlertsProvider({ children }: { children: ReactNode }) {
   const acknowledge = useCallback(
     async (id: string) => {
       setData((list) => list?.map((a) => (a.id === id ? { ...a, acknowledged: true } : a))); // optimistic
-      const saved = await commonApi.acknowledgeLiveAlert(id);
-      setData((list) => list?.map((a) => (a.id === id ? saved : a)));
+      try {
+        const saved = await commonApi.acknowledgeLiveAlert(id);
+        setData((list) => list?.map((a) => (a.id === id ? saved : a)));
+      } catch (e) {
+        setData((list) => list?.map((a) => (a.id === id ? { ...a, acknowledged: false } : a))); // roll back
+        toast(`Could not acknowledge the alert: ${(e as Error).message}`);
+      }
     },
-    [setData],
+    [setData, toast],
   );
 
   const value = useMemo<AlertsValue>(

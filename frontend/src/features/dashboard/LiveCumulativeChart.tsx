@@ -61,7 +61,7 @@ function parseEpoch(t: string, nowSec: number): number | null {
   else if (e < nowSec - DAY / 2) e += DAY;
   return e;
 }
-const fmtGrams = (v: number) => (Number.isInteger(v) ? String(v) : v.toFixed(1));
+const fmtGrams = (v: number) => Number(v).toFixed(2);
 
 interface Slot {
   t: number;
@@ -182,6 +182,8 @@ function LiveCumulativeChartImpl({
   }, [yMaxProp, expected, tolerance?.max, peak]);
   const yMax = axis.yMax;
   const Y_TICKS = axis.ticks;
+  // Y label column sized to the longest label (12px digits ≈ 7.5px each), so "2250" is never cut off
+  const yW = Math.max(Y_W, 10 + Math.ceil(Math.max(...Y_TICKS.map((g) => String(g).length)) * 7.5));
   const y = (g: number) => PLOT_TOP + PLOT_H - (Math.min(Math.max(g, 0), yMax) / yMax) * PLOT_H;
   const plotBottom = PLOT_TOP + PLOT_H;
 
@@ -251,9 +253,9 @@ function LiveCumulativeChartImpl({
   return (
     <div className="relative flex h-full w-full" role="img" aria-label="Cumulative dosage within the current mold, grams per second">
       {/* Y labels stay put while the plot moves */}
-      <svg width={Y_W} height={SVG_H} className="block flex-none" aria-hidden>
+      <svg width={yW} height={SVG_H} className="block flex-none" aria-hidden>
         {Y_TICKS.map((g) => (
-          <text key={g} x={24} y={y(g)} textAnchor="end" dominantBaseline="middle" fontSize={12} fontWeight={500} fill={AXIS} fontFamily="inherit">
+          <text key={g} x={yW - 6} y={y(g)} textAnchor="end" dominantBaseline="middle" fontSize={12} fontWeight={500} fill={AXIS} fontFamily="inherit">
             {g}
           </text>
         ))}
@@ -330,7 +332,7 @@ function LiveCumulativeChartImpl({
         <div
           className="pointer-events-none absolute z-20 -translate-x-1/2 -translate-y-full"
           style={{
-            left: Math.min(Math.max(Y_W + x(hoverT), Y_W + 60), Y_W + viewW - 60),
+            left: Math.min(Math.max(yW + x(hoverT), yW + 60), yW + viewW - 60),
             top: Math.max(y(hv) - 30, 70),
           }}
         >

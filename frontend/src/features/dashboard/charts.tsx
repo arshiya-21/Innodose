@@ -47,7 +47,8 @@ export function CumulativeChart({
     <ResponsiveContainer width="100%" height="100%">
       <ComposedChart data={data} margin={{ top: 24, right: 24, bottom: 0, left: 0 }}>
         <CartesianGrid stroke={GRID} strokeWidth={1} vertical={false} />
-        <XAxis dataKey="time" tick={false} tickLine={false} axisLine={{ stroke: '#d9d9d9' }} height={14} />
+        {/* time of every k-th second (~10 labels), so a 40 s pour stays readable */}
+        <XAxis dataKey="time" interval={Math.max(0, Math.ceil(data.length / 10) - 1)} tick={{ fontSize: 11, fill: AXIS }} tickLine={false} axisLine={{ stroke: '#d9d9d9' }} height={24} />
         {/* type="number" with an explicit domain keeps the Y scale + ticks
             rendering even when every data point is still null (empty state). */}
         <YAxis
@@ -96,7 +97,22 @@ export function CumulativeChart({
             p.index === lastIdx && p.cx != null && p.cy != null ? <circle key="last" cx={p.cx} cy={p.cy} r={5} fill={lastColor} /> : <g key={`d${p.index}`} />
           }
         >
-          <LabelList dataKey="grams" position="top" offset={8} fontSize={12} fill={labelFill} />
+          {/* long pours (40 points): label about 12 steps + always the last value, so labels never overlap */}
+          <LabelList
+            dataKey="grams"
+            content={(p: { x?: number | string; y?: number | string; value?: unknown; index?: number }) => {
+              const i = p.index ?? 0;
+              const every = Math.max(1, Math.ceil(data.length / 12));
+              const show = i === lastIdx || (i % every === 0 && lastIdx - i >= every);
+              if (!show || p.value == null || p.x == null || p.y == null) return null;
+              const v = Number(p.value);
+              return (
+                <text x={Number(p.x)} y={Number(p.y) - 8} textAnchor="middle" fontSize={12} fontWeight={i === lastIdx ? 700 : 400} fill={i === lastIdx ? lastColor : labelFill}>
+                  {Number.isInteger(v) ? v : v.toFixed(2)}
+                </text>
+              );
+            }}
+          />
         </Line>
       </ComposedChart>
     </ResponsiveContainer>
@@ -113,7 +129,7 @@ const TIP_HEADING: Record<string, string> = {
 };
 
 /** Dark hover tooltip (same look as Today's Dosage History): state, box and grams vs. tolerance. */
-function AcrossTip({ active, payload, tolerance, disabled }: { active?: boolean; payload?: { payload?: AcrossMoldsBar }[]; tolerance: { min: number; max: number }; disabled?: boolean }) {
+function AcrossTip({ active, payload, tolerance, disabled, unit = 'gms' }: { active?: boolean; payload?: { payload?: AcrossMoldsBar }[]; tolerance: { min: number; max: number }; disabled?: boolean; unit?: string }) {
   const bar = payload?.[0]?.payload;
   if (!active || !bar || disabled) return null;
   const label = STATE_LABEL[bar.state] ?? '';
@@ -122,15 +138,16 @@ function AcrossTip({ active, payload, tolerance, disabled }: { active?: boolean;
       <p className="type-title-1" style={{ color: TIP_HEADING[label] ?? '#fff' }}>{label}</p>
       <p className="mt-2.5 type-label-2 text-white/80">Box {bar.boxNo}</p>
       <p className="mt-2.5 type-body-1 text-white">
-        {bar.grams} gms
-        {tolerance.max > tolerance.min && <span className="type-body-2 text-white/60"> ({tolerance.min} - {tolerance.max} gms)</span>}
+        {unit === 'gms' ? Number(bar.grams).toFixed(2) : bar.grams} {unit}
+        {bar.doseGms != null && <> · {Number(bar.doseGms).toFixed(2)} gms</>}
+        {tolerance.max > tolerance.min && <span className="type-body-2 text-white/60"> ({tolerance.min} - {tolerance.max} {unit})</span>}
       </p>
     </div>
   );
 }
 
 /** Final dosage per box, grey inside tolerance, red outside (dashboard + Past Records "View Graph"). */
-export function AcrossMoldsChart({ bars, tolerance }: { bars: AcrossMoldsBar[]; tolerance: { min: number; max: number } }) {
+export function AcrossMoldsChart({ bars, tolerance, unit = 'gms' }: { bars: AcrossMoldsBar[]; tolerance: { min: number; max: number }; /** 'sec' = bar values are dosing seconds */ unit?: 'gms' | 'sec' }) {
   const isEmpty = !bars || bars.length === 0;
   const data: AcrossMoldsBar[] = isEmpty
     ? Array.from({ length: 10 }, (_, i) => ({ boxNo: `B-${i + 1}`, grams: 0, state: 'optimal' as const }))
@@ -160,14 +177,32 @@ export function AcrossMoldsChart({ bars, tolerance }: { bars: AcrossMoldsBar[]; 
         {showBand && (
           <ReferenceArea y1={tolerance.min} y2={tolerance.max} fill={BAND} fillOpacity={0.14} stroke={BAND} strokeDasharray="4 4" strokeOpacity={0.85} />
         )}
-        <XAxis dataKey="boxNo" interval={0} tick={{ fontSize: 12, fill: AXIS }} tickLine={false} axisLine={{ stroke: '#d9d9d9' }} height={28} />
+        {/* many boxes (e.g. 70 in a day): show every k-th box number so they never overlap */}
+        <XAxis dataKey="boxNo" interval={Math.max(0, Math.ceil(data.length / 20) - 1)} tick={{ fontSize: 12, fill: AXIS }} tickLine={false} axisLine={{ stroke: '#d9d9d9' }} height={28} />
         <YAxis domain={[0, yMax]} ticks={yTicks} tick={{ fontSize: 12, fill: AXIS }} tickLine={false} axisLine={false} width={32} />
-        <Tooltip cursor={{ fill: 'rgba(0,0,0,0.04)' }} content={<AcrossTip tolerance={tolerance} disabled={isEmpty} />} wrapperStyle={{ outline: 'none', zIndex: 40 }} />
-        <Bar dataKey="grams" barSize={21} isAnimationActive={false}>
+        <Tooltip cursor={{ fill: 'rgba(0,0,0,0.04)' }} content={<AcrossTip tolerance={tolerance} disabled={isEmpty} unit={unit} />} wrapperStyle={{ outline: 'none', zIndex: 40 }} />
+        <Bar dataKey="grams" maxBarSize={21} isAnimationActive={false}>
           {data.map((b, i) => (
             <Cell key={`${b.boxNo}-${i}`} fill={b.state === 'optimal' ? 'url(#barGrey)' : 'url(#barOut)'} fillOpacity={b.grams === 0 ? 0 : 1} />
           ))}
-          {!isEmpty && <LabelList dataKey="grams" position="top" offset={6} fontSize={12} fill={INK} />}
+          {!isEmpty && (
+            <LabelList
+              dataKey="grams"
+              content={(p: { x?: number | string; y?: number | string; width?: number | string; value?: unknown; index?: number }) => {
+                // value above the bar only while it fits (~40 px per label at 2 decimals); hover still shows every value
+                const i = p.index ?? 0;
+                const w = Number(p.width ?? 0);
+                const every = Math.max(1, Math.ceil(40 / Math.max(1, w * 1.6)));
+                if (p.value == null || p.x == null || p.y == null || (i % every !== 0 && i !== data.length - 1)) return null;
+                const v = Number(p.value);
+                return (
+                  <text x={Number(p.x) + w / 2} y={Number(p.y) - 6} textAnchor="middle" fontSize={data.length > 30 ? 10 : 12} fill={INK}>
+                    {unit === 'gms' ? v.toFixed(2) : v}
+                  </text>
+                );
+              }}
+            />
+          )}
         </Bar>
       </BarChart>
     </ResponsiveContainer>
@@ -192,7 +227,16 @@ export function CumulativeLegend() {
   );
 }
 
-export function AcrossMoldsLegend() {
+export function AcrossMoldsLegend({ bySeconds = false }: { bySeconds?: boolean }) {
+  if (bySeconds) {
+    // Manual / Joystick Mode: bar height = dosing time; colour still = dose result
+    return (
+      <div className="flex items-center gap-[18px]">
+        <LegendItem color={BAR_GREY} label="Dosing Time per Box (sec)" />
+        <LegendItem color={BAR_OUT} label="Dose Beyond Tolerance" />
+      </div>
+    );
+  }
   return (
     <div className="flex items-center gap-[18px]">
       <LegendItem color={BAR_GREY} label="Final Dosage per Box" />

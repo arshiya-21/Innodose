@@ -16,14 +16,19 @@ Behaviour:
   - A "run" is 3-25 boxes of the same component. BOX COUNT starts at 1 and
     increments inside a run; when the run ends, the simulator picks a new
     component and BOX COUNT resets to 1.
-  - Pouring time per row is one of {10, 20, 30} sec. `FLOW RATE_1..40` hold
-    the per-second dosage (first `pouring_time` slots filled, rest zero) and
-    sum to WEIGHT OF INOCULANT +-1 g.
+  - Pouring time = expected dose / flow rate. `FLOW RATE_1..N` hold the
+    per-second dosage, written second by second in live mode, exactly like the
+    machine's logger. The backend's actual dose is the sum of FLOW RATE_1 ..
+    FLOW RATE_<POURING TIME>; `DOSAGE / SEC` is also filled when that column exists.
+  - Only columns the table really has are written (LADLE, DOSAGE / SEC, ...
+    are optional, as in castingColumns.ts).
+  - Times are plant wall-clock time (PLANT_TZ, default Asia/Kolkata), the same
+    as the logger, so "today" matches the dashboard even on a UTC server.
   - On startup in live mode, the simulator reads the latest row and resumes
     the day counters so CURRENT DAY DOSES stays continuous across restarts.
 
 Dependencies:
-    pip install pymysql python-dotenv
+    pip install pymysql python-dotenv tzdata
 """
 from __future__ import annotations
 import argparse
@@ -32,6 +37,7 @@ import signal
 import sys
 import time
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 try:
     import pymysql
@@ -47,6 +53,21 @@ USER = os.environ.get("MYSQL_USER", "root")
 PASSWORD = os.environ.get("MYSQL_PASSWORD", "root")
 DATA_DB = os.environ.get("MYSQL_DATA_DATABASE", "inodose_test")  # target DB for innodose_casting_details_v2
 ADMIN_DB = os.environ.get("MYSQL_DATABASE", "inodose_test")      # DB that holds `components`
+_TZ_NAME = os.environ.get("PLANT_TZ", "Asia/Kolkata")  # same default as the backend
+try:
+    PLANT_TZ = ZoneInfo(_TZ_NAME)
+except Exception:  # Windows without the tzdata package
+    from datetime import timezone
+    if _TZ_NAME == "Asia/Kolkata":
+        PLANT_TZ = timezone(timedelta(hours=5, minutes=30))
+    else:
+        print(f"Time zone {_TZ_NAME!r} not found (pip install tzdata); using this PC's local time.")
+        PLANT_TZ = None
+
+
+def plant_now() -> datetime:
+    """Current plant wall-clock time (naive), the way the machine's logger stores `datetime`."""
+    return datetime.now(PLANT_TZ).replace(tzinfo=None, microsecond=0)
 
 
 # ----------------------------- config -------------------------------------
@@ -125,6 +146,34 @@ def connect():
     )
 
 
+TABLE_COLS: set[str] = set()   # columns innodose_casting_details_v2 really has (filled at startup)
+FLOW_COUNT = 40                # how many FLOW RATE_n columns it has
+
+
+def load_table_columns(conn) -> None:
+    """Read the table's columns so only existing ones are written (LADLE, DOSAGE / SEC, ... are optional)."""
+    global FLOW_COUNT
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT column_name AS name FROM information_schema.columns "
+            "WHERE table_schema = DATABASE() AND table_name = 'innodose_casting_details_v2'"
+        )
+        TABLE_COLS.update(str(r.get("name") or r.get("NAME") or r.get("COLUMN_NAME")) for r in cur.fetchall())
+    conn.commit()
+    n = 0
+    while f"FLOW RATE_{n + 1}" in TABLE_COLS:
+        n += 1
+    FLOW_COUNT = n
+
+
+def flow_col(i: int) -> str:
+    return f"FLOW RATE_{i}"
+
+
+def _only_existing(row: dict) -> dict:
+    return {k: v for k, v in row.items() if k in TABLE_COLS}
+
+
 def load_components(conn) -> list[dict]:
     with conn.cursor() as cur:
         cur.execute(
@@ -187,7 +236,7 @@ class State:
             r = cur.fetchone()
             if not r:
                 return
-            today = datetime.now().date()
+            today = plant_now().date()
             if r["d"] == today:
                 # continue the box numbering of the component that is running
                 self.current_component = next((c for c in self.components if c["component_id"] == r["COMPONENT ID"]), None)
@@ -245,8 +294,10 @@ class State:
         flow = float(comp["flow_rate_gms_sec"])
         # Physically consistent: grams can't exceed flow rate x time, so the pour lasts actual / flow seconds
         # (~ the component's configured pouring time) instead of a random 10/20/30 s.
-        pouring_time = max(1, round(actual / flow))
+        # ... but never longer than the FLOW RATE_n columns the logger's table has.
+        pouring_time = max(1, min(FLOW_COUNT or 40, round(actual / flow)))
         per_sec = split_per_second(actual, pouring_time)
+        actual = sum(per_sec)  # the backend's actual dose is exactly the sum of FLOW RATE_1..N
         content = (actual / (bunch_kg * 1000)) * 100
         spec_grav = random.uniform(7.1, 7.3)
         step_size = flow * random.uniform(0.9, 1.1)
@@ -271,6 +322,8 @@ class State:
             "LOAD PV": round(load_pv, 2),
             "LOAD MEASURED": round(load_measured, 2),
         }
+        for i, v in enumerate(per_sec, start=1):
+            row[flow_col(i)] = v
         row["DOSAGE / SEC"] = ", ".join(f"{v:g}" for v in per_sec)
         row["CURRENT DAY DOSES"] = ds["doses"]
         row["CURRENT DAY MISSED DOSES"] = ds["missed"]
@@ -282,16 +335,20 @@ class State:
 
 
 def _strip_internal(row: dict) -> dict:
-    """Drop non-schema fields (those prefixed with '__') before writing."""
-    return {k: v for k, v in row.items() if not k.startswith("__")}
+    """Drop internal fields ('__' prefix) and columns the table does not have before writing."""
+    return _only_existing({k: v for k, v in row.items() if not k.startswith("__")})
 
 
 def insert_row_live(conn, row: dict) -> int:
-    """Insert the row with an empty per-second string and zero weight, and return its id.
-    The caller then appends to `DOSAGE / SEC` and updates WEIGHT OF INOCULANT each second."""
+    """Insert the row with no per-second values yet (FLOW RATE_n NULL = not written) and zero weight, and
+    return its id. The caller then writes FLOW RATE_<sec> (and `DOSAGE / SEC`) each second, like the logger."""
     start = dict(_strip_internal(row))
-    start["WEIGHT OF INOCULANT"] = 0.0
-    start["DOSAGE / SEC"] = ""
+    for i in range(1, FLOW_COUNT + 1):
+        start.pop(flow_col(i), None)
+    if "WEIGHT OF INOCULANT" in start:
+        start["WEIGHT OF INOCULANT"] = 0.0
+    if "DOSAGE / SEC" in start:
+        start["DOSAGE / SEC"] = ""
     columns = list(start.keys())
     escaped = ", ".join(f"`{c}`" for c in columns)
     placeholders = "(" + ", ".join(["%s"] * len(columns)) + ")"
@@ -309,16 +366,26 @@ def insert_row_live(conn, row: dict) -> int:
 
 def update_sec(conn, row_id: int, sec: int, flow_value: float, running_total: float) -> None:
     piece = f"{round(flow_value, 2):g}"
+    sets: list[str] = []
+    values: list = []
+    if flow_col(sec) in TABLE_COLS:
+        sets.append(f"`{flow_col(sec)}` = %s")
+        values.append(flow_value)
+    if "DOSAGE / SEC" in TABLE_COLS:
+        sets.append(
+            "`DOSAGE / SEC` = CASE WHEN `DOSAGE / SEC` IS NULL OR `DOSAGE / SEC` = '' THEN %s "
+            "ELSE CONCAT(`DOSAGE / SEC`, ', ', %s) END"
+        )
+        values += [piece, piece]
+    if "WEIGHT OF INOCULANT" in TABLE_COLS:
+        sets.append("`WEIGHT OF INOCULANT` = %s")
+        values.append(round(running_total, 1))
+    if not sets:
+        return
     with conn.cursor() as cur:
         cur.execute(
-            "UPDATE innodose_casting_details_v2 "
-            "SET `DOSAGE / SEC` = CASE "
-            "       WHEN `DOSAGE / SEC` IS NULL OR `DOSAGE / SEC` = '' THEN %s "
-            "       ELSE CONCAT(`DOSAGE / SEC`, ', ', %s) "
-            "     END, "
-            "    `WEIGHT OF INOCULANT` = %s "
-            "WHERE id = %s",
-            [piece, piece, round(running_total, 1), row_id],
+            f"UPDATE innodose_casting_details_v2 SET {', '.join(sets)} WHERE id = %s",
+            values + [row_id],
         )
     conn.commit()
 
@@ -327,13 +394,14 @@ def insert_rows(conn, rows: list[dict]):
     if not rows:
         return
     rows = [_strip_internal(r) for r in rows]
-    columns = list(rows[0].keys())
+    # Rows of different pour lengths fill different FLOW RATE_n columns: take every column any row uses.
+    columns = list(dict.fromkeys(c for r in rows for c in r))
     escaped = ", ".join(f"`{c}`" for c in columns)
     placeholder = "(" + ", ".join(["%s"] * len(columns)) + ")"
     placeholders = ", ".join(placeholder for _ in rows)
     values: list = []
     for r in rows:
-        values.extend(r[c] for c in columns)
+        values.extend(r.get(c) for c in columns)
     with conn.cursor() as cur:
         cur.execute(
             f"INSERT INTO innodose_casting_details_v2 ({escaped}) VALUES {placeholders}",
@@ -353,7 +421,7 @@ def run_backfill(conn, components):
         conn.commit()
 
     state = State(components)
-    now = datetime.now()
+    now = plant_now()
     start = now - timedelta(days=args.days)
     timestamps = sorted(
         start + timedelta(seconds=random.randint(0, args.days * 86400))
@@ -462,22 +530,22 @@ def run_live(conn, components):
             with conn.cursor() as cur:
                 cur.execute(
                     "SELECT MAX(`BOX COUNT`) AS m FROM innodose_casting_details_v2 "
-                    "WHERE DATE(datetime) = CURDATE() AND `COMPONENT ID` = %s",
-                    [cur_id],
+                    "WHERE DATE(datetime) = %s AND `COMPONENT ID` = %s",
+                    [plant_now().date(), cur_id],
                 )
                 got = cur.fetchone()
             conn.commit()
             top = int((got["m"] if isinstance(got, dict) else got[0]) or 0)
             if top > state.box_in_run:
                 state.box_in_run = top
-        row = state.next_row(datetime.now(), pending)
+        row = state.next_row(plant_now(), pending)
         per_sec = row.get("__per_sec") or []
         pouring_time = int(row["POURING TIME"])
         row_id = insert_row_live(conn, row)
         tick += 1
 
         print(
-            f"[{datetime.now():%H:%M:%S}] tick {tick}: "
+            f"[{plant_now():%H:%M:%S}] tick {tick}: "
             f"start {row['COMPONENT ID']}  box {row['BOX COUNT']}  "
             f"pour {pouring_time}s  target {row['WEIGHT OF INOCULANT']}g  (row id {row_id})"
         )
@@ -498,7 +566,7 @@ def run_live(conn, components):
         extra = max(0.0, pick_interval() - pouring_time - handling_gap)
         gap = handling_gap + extra
         print(
-            f"[{datetime.now():%H:%M:%S}]   done: actual {running:.1f}g  "
+            f"[{plant_now():%H:%M:%S}]   done: actual {running:.1f}g  "
             f"gap {gap:.1f}s before next pour"
         )
         remaining = gap
@@ -511,6 +579,10 @@ def run_live(conn, components):
 # ----------------------------- entrypoint ---------------------------------
 
 conn = connect()
+load_table_columns(conn)
+if not TABLE_COLS:
+    print(f"Table `{DATA_DB}`.innodose_casting_details_v2 not found.")
+    sys.exit(1)
 components = load_components(conn)
 if not components:
     print(f"No active components in `{ADMIN_DB}`.components - start the backend once to seed them.")

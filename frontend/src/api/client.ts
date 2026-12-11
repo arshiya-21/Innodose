@@ -85,7 +85,7 @@ export async function request<T>(method: Method, path: string, opts: RequestOpti
 
   if (config.useMock) {
     const res = await handleMockRequest(method, url, opts.body, token, opts.signal, config.mockLatencyMs);
-    if (res.status === 401 && onUnauthorized && !path.startsWith('/auth/login')) onUnauthorized();
+    if (res.status === 401 && onUnauthorized && signsOut(path)) onUnauthorized();
     if (res.status >= 400) throw new ApiError(res.status, messageOf(res.body) ?? `Request failed (${res.status})`, res.body);
     return res.body as T;
   }
@@ -119,7 +119,7 @@ export async function request<T>(method: Method, path: string, opts: RequestOpti
   }
 
   const data = text ? safeJson(text) : null;
-  if (res.status === 401 && onUnauthorized && !path.startsWith('/auth/login')) onUnauthorized();
+  if (res.status === 401 && onUnauthorized && signsOut(path)) onUnauthorized();
   if (!res.ok) throw new ApiError(res.status, messageOf(data) ?? `Request failed (${res.status})`, data);
   return data as T;
 }
@@ -132,8 +132,13 @@ function safeJson(t: string) {
   }
 }
 function messageOf(b: unknown): string | undefined {
-  return b && typeof b === 'object' && 'message' in b ? String((b as { message: unknown }).message) : undefined;
+  if (!b || typeof b !== 'object') return undefined;
+  // Some routes answer { message }, others { error } — show whichever the server sent.
+  const m = (b as { message?: unknown; error?: unknown }).message ?? (b as { error?: unknown }).error;
+  return m != null ? String(m) : undefined;
 }
+/** 401 means "session expired" except on login and on a wrong current password (Profile → change password). */
+const signsOut = (path: string) => !path.startsWith('/auth/login') && !path.startsWith('/auth/password');
 
 export const api = {
   get: <T>(path: string, opts?: RequestOptions) => request<T>('GET', path, opts),

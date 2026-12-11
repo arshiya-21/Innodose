@@ -16,7 +16,7 @@ interface BrandingValue {
   reset: () => Promise<void>;
 }
 
-const FALLBACK_NAME = 'Gujarat Metal Cast';
+const FALLBACK_NAME = '';
 const BrandingContext = createContext<BrandingValue | null>(null);
 /** '' = never customised → bundled default; 'none' = removed on purpose → no logo; otherwise the uploaded data URL. */
 const withDefault = (b: Branding): Branding => ({ ...b, logoUrl: b.logoUrl === 'none' ? '' : b.logoUrl || defaultLogo });

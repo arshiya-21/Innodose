@@ -28,14 +28,17 @@ export function Modal({ open, onClose, title, header, children, footer, width = 
   const big = width === 'xl';
   const host = document.getElementById('modal-root') ?? document.body;
   return createPortal(
-    <div className={cn('fixed inset-0 z-[100] flex justify-center', big ? 'items-center p-6' : 'items-end sm:items-center')}>
+    // Height is limited by this overlay (max-h-full), not by vh: the app is zoomed to fit the screen (ScaleToFit) and
+    // vh is not zoomed with it, so a 90vh popup ran past the bottom of the screen and could not be scrolled to the end.
+    // Extra space at the bottom (pb) for the same reason as AppLayout: the window can reach below the screen edge.
+    <div className={cn('fixed inset-0 z-[100] flex justify-center', big ? 'items-center px-6 pb-[40px] pt-6' : 'items-end px-4 pb-[40px] pt-4 sm:items-center')}>
       <div className={cn('anim-fade absolute inset-0', big ? 'bg-black/25' : 'bg-black/40')} onClick={onClose} aria-hidden />
       <div
         role="dialog"
         aria-modal="true"
         aria-label={title}
         className={cn(
-          'anim-pop relative z-10 flex max-h-[90vh] w-full flex-col overflow-hidden rounded-dialog bg-white',
+          'anim-pop relative z-10 flex max-h-full w-full flex-col overflow-hidden rounded-dialog bg-white',
           big ? 'shadow-[0_12px_48px_rgba(0,0,0,0.22)]' : 'shadow-[0_8px_32px_rgba(0,0,0,0.24)]',
           widths[width],
         )}
@@ -46,7 +49,7 @@ export function Modal({ open, onClose, title, header, children, footer, width = 
             <Icon name="close" size={big ? 22 : 20} />
           </button>
         </header>
-        <div className={cn('flex-1 overflow-auto scroll-thin', big ? 'px-6 pb-6 pt-5' : 'px-4 py-4')}>{children}</div>
+        <div className={cn('min-h-0 flex-1 overflow-auto scroll-thin', big ? 'px-6 pb-6 pt-5' : 'px-4 py-4')}>{children}</div>
         {footer && <footer className="flex justify-end gap-2 border-t border-gray-200 px-4 py-3">{footer}</footer>}
       </div>
     </div>,

@@ -10,8 +10,13 @@ import { AcrossMoldsChart, AcrossMoldsLegend, CumulativeChart, CumulativeLegend 
 
 type Tab = 'dosage' | 'alerts';
 const ymd = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-/** Last 30 days up to today, so recent records always show on first open. */
-const defaultFilters = (): RecordFilters => ({ from: ymd(new Date(Date.now() - 30 * 86400000)), to: ymd(new Date()), componentId: 'all', machineId: 'all', page: 1 });
+/** Opens on the last 5 days (today and the 4 days before); pick From / To for any other range. */
+const DEFAULT_DAYS = 5;
+const defaultFilters = (): RecordFilters => {
+  const today = new Date();
+  const from = new Date(today.getFullYear(), today.getMonth(), today.getDate() - (DEFAULT_DAYS - 1));
+  return { from: ymd(from), to: ymd(today), componentId: 'all', machineId: 'all', page: 1 };
+};
 
 /**
  * Past Records (Dosage and Alerts tabs).
@@ -28,6 +33,13 @@ export function PastRecordsPage() {
   const [draft, setDraft] = useState(defaultFilters);
   const [applied, setApplied] = useState(defaultFilters);
   const setPage = (page: number) => setApplied((f) => ({ ...f, page }));
+  // Empty date = open-ended; From later than To is swapped instead of silently returning nothing.
+  const apply = () => {
+    const next = { ...draft, page: 1 };
+    if (next.from && next.to && next.from > next.to) [next.from, next.to] = [next.to, next.from];
+    setDraft(next);
+    setApplied(next);
+  };
 
   const componentOptions = [{ value: 'all', label: 'All' }, ...(componentsQ.data ?? []).map((c) => ({ value: c.id, label: c.componentName }))];
   const machineOptions = [{ value: 'all', label: 'All' }, ...machines.map((m) => ({ value: m.id, label: m.machineName }))];
@@ -35,8 +47,8 @@ export function PastRecordsPage() {
   return (
     <div className="flex flex-col gap-4 px-6 py-3">
       <div className="flex flex-wrap items-center gap-4">
-        <DateField label="From:" value={draft.from} onChange={(from) => setDraft({ ...draft, from })} />
-        <DateField label="To:" value={draft.to} onChange={(to) => setDraft({ ...draft, to })} />
+        <DateField label="From:" value={draft.from} max={draft.to || undefined} onChange={(from) => setDraft({ ...draft, from })} />
+        <DateField label="To:" value={draft.to} min={draft.from || undefined} onChange={(to) => setDraft({ ...draft, to })} />
         <div className="flex items-center gap-2">
           <span className="type-body-2 text-gray-600">Component:</span>
           <Select value={draft.componentId} onChange={(componentId) => setDraft({ ...draft, componentId })} ariaLabel="Filter by component" options={componentOptions} indicator="triangle" indicatorSize={20} className="w-[200px]" buttonClassName="font-bold" />
@@ -45,7 +57,7 @@ export function PastRecordsPage() {
           <span className="type-body-2 text-gray-600">Machine:</span>
           <Select value={draft.machineId} onChange={(machineId) => setDraft({ ...draft, machineId })} ariaLabel="Filter by machine" options={machineOptions} indicator="triangle" indicatorSize={20} className="w-[180px]" buttonClassName="font-bold" />
         </div>
-        <Button variant="apply" onClick={() => setApplied({ ...draft, page: 1 })}>Apply</Button>
+        <Button variant="apply" onClick={apply}>Apply</Button>
       </div>
 
       <Tabs<Tab>
@@ -72,7 +84,7 @@ function DosageTab({ filters, onPage }: { filters: RecordFilters; onPage: (p: nu
   const [dose, setDose] = useState<{ dose: DoseRecord; component: string; date: string } | null>(null);
 
   if (q.error) return <ErrorBanner message={q.error.message} onRetry={q.reload} />;
-  if (!q.data) return <LoadingBlock />;
+  if (!q.data || q.loading) return <LoadingBlock label="Loading records…" />;
   if (!q.data.items.length) return <EmptyState title="No records in this period" message="Adjust the filters and apply again." />;
 
   return (
@@ -110,8 +122,8 @@ function DosageTab({ filters, onPage }: { filters: RecordFilters; onPage: (p: nu
         </Table>
       </TableWrap>
       <Pagination page={q.data.page} pageCount={q.data.pageCount} onChange={onPage} className="py-2" />
-      <ComponentGraphModal target={graph} onClose={() => setGraph(null)} />
-      <DoseGraphModal target={dose} onClose={() => setDose(null)} />
+      <ComponentGraphModal key={graph ? `${graph.component}|${graph.date}` : 'none'} target={graph} onClose={() => setGraph(null)} />
+      <DoseGraphModal key={dose ? String(dose.dose.doseId) : 'none'} target={dose} onClose={() => setDose(null)} />
     </>
   );
 }
@@ -309,7 +321,9 @@ function ComponentGraphModal({ target, onClose }: { target: { component: string;
         <AcrossMoldsLegend />
       </div>
       <div className="mt-1.5 h-[460px]">
-        {q.data ? (
+        {q.error ? (
+          <ErrorBanner message={q.error.message} onRetry={q.reload} />
+        ) : q.data ? (
           <div className="h-full overflow-x-auto overflow-y-hidden border-b border-gray-300 scroll-thin">
             <div className="h-full" style={{ minWidth: Math.max(600, (q.data.bars.length || 10) * 64) }}>
               <AcrossMoldsChart bars={q.data.bars} tolerance={q.data.tolerance} />
@@ -328,7 +342,21 @@ function DoseGraphModal({ target, onClose }: { target: { dose: DoseRecord; compo
   const d = target?.dose;
   const q = useApi(() => pastRecordsApi.doseSeries(d!.doseId), [d?.doseId], { enabled: !!d });
   const optimal = d?.status === 'Optimal Dose';
-  const ticks = useMemo(() => Array.from({ length: 11 }, (_, i) => i * 15), []);
+  // Band = this box's expected range ("1900 - 2100 gms"); the Y scale fits the dose and the band (80 g or 2100 g),
+  // with ~6 "nice" gridlines (was fixed at 0-150 / band 105-125, so big doses ran off the top).
+  const tolerance = useMemo(() => {
+    const m = /([\d.]+)\s*-\s*([\d.]+)/.exec(d?.totalExpectedDose ?? '');
+    return m ? { min: Number(m[1]), max: Number(m[2]) } : null;
+  }, [d?.totalExpectedDose]);
+  const { yMax, ticks } = useMemo(() => {
+    const peak = Math.max(0, ...(q.data ?? []).map((p) => p.grams ?? 0));
+    const top = Math.max(peak, tolerance?.max ?? 0, 10) * 1.15;
+    const rough = top / 6;
+    const mag = Math.pow(10, Math.floor(Math.log10(rough)));
+    const step = [1, 2, 5, 10].map((x) => x * mag).find((s) => s >= rough) ?? 10 * mag;
+    const max = Math.ceil(top / step) * step;
+    return { yMax: max, ticks: Array.from({ length: Math.round(max / step) + 1 }, (_, i) => i * step) };
+  }, [q.data, tolerance]);
   return (
     <Modal
       open={!!d}
@@ -358,8 +386,10 @@ function DoseGraphModal({ target, onClose }: { target: { dose: DoseRecord; compo
         <CumulativeLegend />
       </div>
       <div className="mt-1.5 h-[460px]">
-        {q.data ? (
-          <CumulativeChart data={q.data} tolerance={{ min: 105, max: 125 }} yMax={150} yTicks={ticks} lastColor={optimal ? '#3271d7' : '#e31e24'} bandOpacity={0.1} yWidth={36} labelFill="#2c2c2c" />
+        {q.error ? (
+          <ErrorBanner message={q.error.message} onRetry={q.reload} />
+        ) : q.data ? (
+          <CumulativeChart data={q.data} tolerance={tolerance} yMax={yMax} yTicks={ticks} lastColor={optimal ? '#3271d7' : '#e31e24'} bandOpacity={0.1} yWidth={44} labelFill="#2c2c2c" />
         ) : (
           <LoadingBlock className="h-full" />
         )}
@@ -374,7 +404,7 @@ function AlertsTab({ filters, onPage }: { filters: RecordFilters; onPage: (p: nu
   const { can } = useAuth();
   const { toast } = useToast();
   if (q.error) return <ErrorBanner message={q.error.message} onRetry={q.reload} />;
-  if (!q.data) return <LoadingBlock />;
+  if (!q.data || q.loading) return <LoadingBlock label="Loading alerts…" />;
   if (!q.data.items.length) return <EmptyState title="No alerts in this period" message="Adjust the date range and apply again." />;
 
   const acknowledge = async (id: string) => {

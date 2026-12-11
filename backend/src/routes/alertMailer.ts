@@ -16,8 +16,9 @@ import nodemailer from 'nodemailer';
 import mysql, { type Pool, type RowDataPacket } from 'mysql2/promise';
 import { classifyDose, isSettled } from './alertRules.ts';
 import { loadAlertRules } from './v1Common.ts';
-import { getAlertSource, q } from './alertSource.ts';
+import { getAlertSource, actualDoseSql, autoModeOnlySql, machineMode, q } from './alertSource.ts';
 import { log as rootLog } from '../lib/logger.ts';
+import { daySeqMap, boxLabel, dayOf } from '../lib/daySeq.ts';
 
 const log = rootLog.child('alert-mail');
 
@@ -51,7 +52,7 @@ export function startAlertMailer(): void {
     user: process.env.MYSQL_USER ?? 'root',
     password: process.env.MYSQL_PASSWORD ?? '',
     database: process.env.MYSQL_DATABASE ?? 'inodose_test',
-    waitForConnections: true, connectionLimit: 2, dateStrings: true,
+    waitForConnections: true, enableKeepAlive: true, keepAliveInitialDelay: 10000, connectionLimit: 2, dateStrings: true,
   });
 
   let lastId: number | null = null;
@@ -63,6 +64,7 @@ export function startAlertMailer(): void {
     try {
       const src = await getAlertSource(pool);
       const t = q(src.table);
+      const dose = await actualDoseSql(pool, src); // measured: sum of FLOW RATE_n when present
 
       if (lastId === null) {
         const [m] = await pool.query<RowDataPacket[]>(`SELECT COALESCE(MAX(id), 0) AS mx FROM ${t}`);
@@ -73,8 +75,8 @@ export function startAlertMailer(): void {
 
       const [fetched] = await pool.query<DoseRow[]>(
         `SELECT c.id, c.datetime, c.\`BOX COUNT\` AS box_count, c.\`COMPONENT ID\` AS component_id,
-                m.name AS component_name, GREATEST(COALESCE(c.\`POURING TIME\`,0), COALESCE(m.pouring_time_sec,0)) AS pour, c.${q(src.column)} AS actual, m.expected_dosage_gms AS expected
-           FROM ${t} c LEFT JOIN components m ON m.component_id = c.\`COMPONENT ID\`
+                m.name AS component_name, GREATEST(COALESCE(c.\`POURING TIME\`,0), COALESCE(m.pouring_time_sec,0)) AS pour, ${dose} AS actual, m.expected_dosage_gms AS expected
+           FROM ${t} c LEFT JOIN components m ON m.component_id = TRIM(REPLACE(c.\`COMPONENT ID\`, CHAR(0), ''))
           WHERE c.id > ? ORDER BY c.id ASC LIMIT 200`,
         [lastId],
       );
@@ -83,6 +85,15 @@ export function startAlertMailer(): void {
       const rows = firstOpen === -1 ? fetched : fetched.slice(0, firstOpen);
       if (!rows.length) return;
       lastId = Number(rows[rows.length - 1].id); // advance first: a failure below must not cause re-sends
+      // Alerts are for Auto Mode only: nothing is mailed while the machine is in Manual / Joystick Mode,
+      // and Manual / Joystick doses (total_manual_dosing_time) are dropped below.
+      if ((await machineMode(pool)) !== 'auto') return;
+      const manualFilter = await autoModeOnlySql(pool, src);
+      const autoIds = manualFilter
+        ? new Set((await pool.query<RowDataPacket[]>(
+            `SELECT c.id FROM ${t} c WHERE c.id IN (?)${manualFilter}`, [rows.map((r) => r.id)],
+          ))[0].map((r) => Number(r.id)))
+        : null;
 
       const [cfg] = await pool.query<RowDataPacket[]>('SELECT * FROM email_settings WHERE id = 1 LIMIT 1');
       const s = cfg[0];
@@ -90,6 +101,7 @@ export function startAlertMailer(): void {
 
       const rules = await loadAlertRules(pool);
       const alerts = rows
+        .filter((r) => !autoIds || autoIds.has(Number(r.id)))
         .filter((r) => Date.now() - new Date(String(r.datetime).replace(' ', 'T')).getTime() <= MAX_AGE_MS)
         .map((r) => ({ r, type: classifyDose(r.actual, r.expected, rules.tols, rules.enabled) }))
         .filter((x): x is { r: DoseRow; type: NonNullable<typeof x.type> } => x.type !== null)
@@ -114,8 +126,10 @@ export function startAlertMailer(): void {
           const to = byType.get(RECIPIENT_NAME[type]) ?? [];
           if (!to.length) continue;
           const label = LABEL[type];
-          const box = r.box_count != null ? `B-${r.box_count}` : '—';
-          const fmt = (n: number | null) => (n == null ? 'n/a' : `${Number(n).toFixed(1)} gms`);
+          // box number among that day's doses (same as the Live Dashboard / alerts)
+          const seq = src.table === 'innodose_casting_details_v2' ? await daySeqMap(pool, [dayOf(r.datetime)]) : null;
+          const box = seq?.has(Number(r.id)) ? boxLabel(seq, r.id) : r.box_count != null ? `B-${r.box_count}` : '—';
+          const fmt = (n: number | null) => (n == null ? 'n/a' : `${Number(n).toFixed(2)} gms`);
           try {
             await transport.sendMail({
               from, to, subject: `Inodose alert: ${label} — box ${box}`,

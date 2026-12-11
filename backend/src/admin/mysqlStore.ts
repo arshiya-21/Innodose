@@ -8,6 +8,7 @@ import {
   NAV, MODES, perms, DEFAULT_ADMIN,
 } from './types.ts';
 import { log } from '../lib/logger.ts';
+import { APP_TABLE_COLUMNS } from './appSchema.ts';
 
 const adminLog = log.child('admin');
 
@@ -44,7 +45,7 @@ export async function makeMysqlStore(): Promise<AdminStore> {
     user: process.env.MYSQL_USER ?? 'root',
     password: process.env.MYSQL_PASSWORD ?? '',
     database: process.env.MYSQL_DATABASE ?? 'inodose_test',
-    waitForConnections: true, connectionLimit: 10,
+    waitForConnections: true, enableKeepAlive: true, keepAliveInitialDelay: 10000, connectionLimit: 10,
     multipleStatements: true,
   });
 
@@ -81,14 +82,29 @@ export async function makeMysqlStore(): Promise<AdminStore> {
   for (const f of files) {
     if (done.has(f)) continue;
     const sql = await readFile(path.join(migrationsDir, f), 'utf8');
+    // One statement at a time on ONE connection (SET @x / PREPARE need the same session). The database may be the
+    // customer's own, with some of these tables already there in another shape: "already exists / already gone"
+    // errors are skipped so their table is used as it is (missing columns are added by ensureAppColumns below).
+    const conn = await pool.getConnection();
     try {
-      await pool.query(sql);
-      await pool.query('INSERT INTO schema_migrations (name) VALUES (?)', [f]);
+      for (const stmt of splitSql(sql)) {
+        try {
+          await conn.query(stmt);
+        } catch (e) {
+          const code = (e as { errno?: number }).errno ?? 0;
+          if (!SKIPPABLE.has(code)) throw e;
+          adminLog.info(`${f}: skipped (${(e as Error).message})`);
+        }
+      }
+      await conn.query('INSERT INTO schema_migrations (name) VALUES (?)', [f]);
     } catch (e) {
       adminLog.error(`migration failed: ${f} — ${(e as Error).message}`);
       throw e;
+    } finally {
+      conn.release();
     }
   }
+  await ensureAppColumns(pool);
   await seedIfEmpty(pool);
   const db = process.env.MYSQL_DATABASE ?? 'inodose_test';
   const host = process.env.MYSQL_HOST ?? 'localhost';
@@ -239,6 +255,62 @@ export async function makeMysqlStore(): Promise<AdminStore> {
   } satisfies AdminStore;
 }
 
+/**
+ * MySQL/MariaDB errors that only mean "this is already the way the step wants it" (or "this step does not apply to
+ * a table the customer already had"): table/column/key already exists, column/key already gone, duplicate row,
+ * a data fix on a column that table does not have.
+ */
+const SKIPPABLE = new Set([
+  1050, // ER_TABLE_EXISTS_ERROR
+  1060, // ER_DUP_FIELDNAME
+  1061, // ER_DUP_KEYNAME
+  1022, // ER_DUP_KEY
+  1826, // ER_FK_DUP_NAME
+  1091, // ER_CANT_DROP_FIELD_OR_KEY
+  1054, // ER_BAD_FIELD_ERROR (data fix on a column the customer's table does not have)
+  1062, // ER_DUP_ENTRY
+]);
+
+/** Splits a migration file into statements (comments removed first; our files keep ';' out of strings). */
+function splitSql(sql: string): string[] {
+  return sql
+    .split('\n')
+    .filter((l) => !/^\s*--/.test(l))
+    .join('\n')
+    .split(/;\s*(?:\n|$)/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+/**
+ * Every application table must have the columns in APP_TABLE_COLUMNS. When a table already existed (e.g. the
+ * customer's own `components`) and lacks some of them, add just those columns. Nothing else is changed.
+ */
+async function ensureAppColumns(pool: Pool) {
+  const [rows] = await pool.query<RowDataPacket[]>(
+    'SELECT table_name AS t, column_name AS c FROM information_schema.columns WHERE table_schema = DATABASE()',
+  );
+  const have = new Map<string, Set<string>>();
+  for (const r of rows) {
+    const t = String(r.t ?? r.TABLE_NAME);
+    if (!have.has(t)) have.set(t, new Set());
+    have.get(t)!.add(String(r.c ?? r.COLUMN_NAME));
+  }
+  for (const [table, cols] of Object.entries(APP_TABLE_COLUMNS)) {
+    const existing = have.get(table);
+    if (!existing) continue; // created by the setup scripts in its full shape
+    for (const [col, def] of cols) {
+      if (existing.has(col) || /AUTO_INCREMENT/i.test(def)) continue;
+      try {
+        await pool.query(`ALTER TABLE \`${table}\` ADD COLUMN \`${col}\` ${def}`);
+        adminLog.info(`${table}: added missing column ${col}`);
+      } catch (e) {
+        adminLog.error(`${table}: could not add column ${col} — ${(e as Error).message}`);
+      }
+    }
+  }
+}
+
 async function seedIfEmpty(pool: Pool) {
   const [[{ roleCount }]] = await pool.query<(RowDataPacket & { roleCount: number })[]>(
     'SELECT COUNT(*) AS roleCount FROM permissions',
@@ -272,7 +344,7 @@ async function seedIfEmpty(pool: Pool) {
   if (!companyCount) {
     await pool.query(
       `INSERT INTO company_info (id, name, address, phone, email, gstin, logo_data_url)
-       VALUES (1, 'Gujarat Metal Cast', '', '', '', '', '')`,
+       VALUES (1, '', '', '', '', '', 'none')`, // no sample customer: empty name, no logo (set in Customer Info)
     );
   }
 }

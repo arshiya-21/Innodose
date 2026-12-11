@@ -40,7 +40,7 @@ export function SetupPage() {
       await new Promise((r2) => setTimeout(r2, 1500));
       try {
         const s = await (await fetch(`${config.apiBaseUrl}/setup/status`)).json();
-        if (s.setupRequired === false) { window.location.hash = '#/login'; window.location.reload(); return; }
+        if (s.setupRequired === false) { window.location.replace('/login'); return; }
       } catch { /* still restarting */ }
     }
     setBusy(null);

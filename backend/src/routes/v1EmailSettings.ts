@@ -25,7 +25,7 @@ function getPool(): Pool | null {
     user: process.env.MYSQL_USER ?? 'root',
     password: process.env.MYSQL_PASSWORD ?? '',
     database: process.env.MYSQL_DATABASE ?? 'inodose_test',
-    waitForConnections: true, connectionLimit: 3,
+    waitForConnections: true, enableKeepAlive: true, keepAliveInitialDelay: 10000, connectionLimit: 3,
   });
   return pool;
 }

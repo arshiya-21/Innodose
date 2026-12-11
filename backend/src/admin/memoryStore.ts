@@ -31,7 +31,7 @@ export function makeMemoryStore(): AdminStore {
   passwords.set(admin.id, hashPw(DEFAULT_ADMIN.password));
 
   let company: CompanyInfo = {
-    name: 'Gujarat Metal Cast', address: '', phone: '', email: '', gstin: '', logoDataUrl: '',
+    name: '', address: '', phone: '', email: '', gstin: '', logoDataUrl: 'none',
   };
 
   return {

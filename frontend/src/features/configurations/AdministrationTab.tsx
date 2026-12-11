@@ -217,7 +217,7 @@ export function AdministrationTab() {
             value={name}
             onChange={(e) => setName(e.target.value)}
             disabled={!allowed}
-            placeholder="e.g. Gujarat Metal Cast"
+            placeholder="Customer name"
             className="mt-1 w-full rounded-lg border border-gray-300 px-3 py-2 type-body-2 focus:border-gray-800 focus:outline-none disabled:bg-gray-100"
           />
         </label>

@@ -11,7 +11,4 @@ CREATE TABLE IF NOT EXISTS machines (
   UNIQUE KEY uq_machines_name (name)
 ) ENGINE=InnoDB AUTO_INCREMENT=1;
 
-INSERT IGNORE INTO machines (product_id, name, production_line, date_added) VALUES
-  ('12335', 'Inodose Machine 1', 'Production Line 1', '2026-08-15'),
-  ('44511', 'Inodose Machine 2', 'Production Line 2', '2026-07-01'),
-  ('37722', 'Inodose Machine 3', 'Production Line 3', '2026-07-15');
+-- No sample machines: a new installation starts empty and the plant adds its own (Configurations → Machines).

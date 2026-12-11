@@ -33,15 +33,24 @@ function getPool(): Pool | null {
     user: process.env.MYSQL_USER ?? 'root',
     password: process.env.MYSQL_PASSWORD ?? '',
     database: process.env.MYSQL_DATABASE ?? 'inodose_test',
-    waitForConnections: true, connectionLimit: 5,
+    waitForConnections: true, enableKeepAlive: true, keepAliveInitialDelay: 10000, connectionLimit: 5,
     dateStrings: true,
   });
   return pool;
 }
 
+/** The screens use ids like "m1"; the table uses 1. */
+const numId = (v: unknown) => Number(String(v ?? '').replace(/^m/, '')) || 0;
+/** Clear message for the screen (it reads `message`). */
+function dbMessage(e: unknown): string {
+  const err = e as { errno?: number; message?: string };
+  if (err.errno === 1062) return 'A machine with this Product ID or Machine Name already exists.';
+  return err.message ?? 'Could not save the machine.';
+}
+
 function shape(r: MachineRow) {
   return {
-    id: r.id,
+    id: `m${r.id}`,
     productId: r.product_id,
     name: r.name,
     machineName: r.name,
@@ -58,17 +67,18 @@ export function machinesRouter(adminStore?: AdminStore) {
 
   r.get('/machines', async (_req, res) => {
     const p = getPool();
-    if (!p) return res.status(503).json({ error: 'MySQL not configured' });
+    if (!p) return res.status(503).json({ message: 'MySQL not configured' });
     const [rows] = await p.query<MachineRow[]>('SELECT * FROM machines ORDER BY id');
     res.json(rows.map(shape));
   });
 
   r.post('/machines', async (req, res) => {
     const p = getPool();
-    if (!p) return res.status(503).json({ error: 'MySQL not configured' });
-    const { productId, name, productionLine, dateAdded } = req.body ?? {};
+    if (!p) return res.status(503).json({ message: 'MySQL not configured' });
+    const { productId, productionLine, dateAdded } = req.body ?? {};
+    const name = req.body?.machineName ?? req.body?.name; // the screen sends machineName
     if (!productId || !name || !productionLine) {
-      return res.status(400).json({ error: 'productId, name, productionLine are required' });
+      return res.status(400).json({ message: 'Product ID, Machine Name and Production Line are required.' });
     }
     try {
       const who = await usernameFrom(req, adminStore);
@@ -77,21 +87,27 @@ export function machinesRouter(adminStore?: AdminStore) {
          VALUES (?, ?, ?, COALESCE(?, CURRENT_DATE), ?)`,
         [productId, name, productionLine, dateAdded || null, who],
       );
-      const [rows] = await p.query<MachineRow[]>('SELECT * FROM machines WHERE id = ?', [(out as { insertId: number }).insertId]);
+      const newId = (out as { insertId: number }).insertId;
+      // Control Panel state for the new machine (Auto mode), so Apply works straight away.
+      await p.query("INSERT IGNORE INTO machine_state (machine_id, mode) VALUES (?, 'auto')", [newId]).catch(() => undefined);
+      const [rows] = await p.query<MachineRow[]>('SELECT * FROM machines WHERE id = ?', [newId]);
       res.status(201).json(shape(rows[0]));
     } catch (e) {
-      res.status(400).json({ error: (e as Error).message });
+      res.status(400).json({ message: dbMessage(e) });
     }
   });
 
   r.put('/machines/:id', async (req, res) => {
     const p = getPool();
-    if (!p) return res.status(503).json({ error: 'MySQL not configured' });
-    const { productId, name, productionLine, active, dateAdded } = req.body ?? {};
-    const [existing] = await p.query<MachineRow[]>('SELECT * FROM machines WHERE id = ?', [req.params.id]);
-    if (!existing[0]) return res.status(404).json({ error: 'Not found' });
+    if (!p) return res.status(503).json({ message: 'MySQL not configured' });
+    const { productId, productionLine, active, dateAdded } = req.body ?? {};
+    const name = req.body?.machineName ?? req.body?.name;
+    const id = numId(req.params.id);
+    const [existing] = await p.query<MachineRow[]>('SELECT * FROM machines WHERE id = ?', [id]);
+    if (!existing[0]) return res.status(404).json({ message: 'Machine not found.' });
     const cur = existing[0];
     const who = await usernameFrom(req, adminStore);
+    try {
     await p.query(
       `UPDATE machines SET product_id = ?, name = ?, production_line = ?, active = ?, date_added = ?, updated_by = ?
        WHERE id = ?`,
@@ -102,24 +118,27 @@ export function machinesRouter(adminStore?: AdminStore) {
         active != null ? (active ? 1 : 0) : cur.active,
         dateAdded ?? (typeof cur.date_added === 'string' ? cur.date_added : cur.date_added.toISOString().slice(0, 10)),
         who,
-        req.params.id,
+        id,
       ],
     );
-    const [rows] = await p.query<MachineRow[]>('SELECT * FROM machines WHERE id = ?', [req.params.id]);
+    } catch (e) {
+      return res.status(400).json({ message: dbMessage(e) });
+    }
+    const [rows] = await p.query<MachineRow[]>('SELECT * FROM machines WHERE id = ?', [id]);
     res.json(shape(rows[0]));
   });
 
   r.delete('/machines/:id', async (req, res) => {
     const p = getPool();
-    if (!p) return res.status(503).json({ error: 'MySQL not configured' });
-    await p.query('DELETE FROM machines WHERE id = ?', [req.params.id]);
+    if (!p) return res.status(503).json({ message: 'MySQL not configured' });
+    await p.query('DELETE FROM machines WHERE id = ?', [numId(req.params.id)]);
     res.status(204).end();
   });
 
   // Bulk delete: DELETE /machines  { ids: [...] }  (API contract)
   r.delete('/machines', async (req, res) => {
     const p = getPool();
-    if (!p) return res.status(503).json({ error: 'MySQL not configured' });
+    if (!p) return res.status(503).json({ message: 'MySQL not configured' });
     const ids: unknown = req.body?.ids;
     if (!Array.isArray(ids) || ids.length === 0) {
       return res.status(400).json({ message: 'ids (non-empty array) is required.' });

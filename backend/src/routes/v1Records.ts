@@ -10,6 +10,9 @@ import { Router } from 'express';
 import mysql, { type Pool, type RowDataPacket } from 'mysql2/promise';
 import type { AdminStore } from '../admin/store.ts';
 import { requireAuthV1 } from './authV1.ts';
+import { ComponentMap, sameComponent, cleanComponentId } from '../lib/componentKey.ts';
+import { dayLabels, boxLabel } from '../lib/daySeq.ts';
+import { tolerateMissingCastingColumns, FLOW_RATES_SQL, ACTUAL_DOSE_SQL, UNIQUE_DOSE_SQL, componentKeySql, exactCumulative, flowTexts, flowSampleCount } from '../lib/castingColumns.ts';
 
 let pool: Pool | null = null;
 function getPool(): Pool | null {
@@ -21,10 +24,10 @@ function getPool(): Pool | null {
     user: process.env.MYSQL_USER ?? 'root',
     password: process.env.MYSQL_PASSWORD ?? '',
     database: process.env.MYSQL_DATABASE ?? 'inodose_test',
-    waitForConnections: true, connectionLimit: 3,
+    waitForConnections: true, enableKeepAlive: true, keepAliveInitialDelay: 10000, connectionLimit: 3,
     dateStrings: true,
   });
-  return pool;
+  return tolerateMissingCastingColumns(pool);
 }
 
 const PAGE_SIZE = 10;
@@ -59,14 +62,14 @@ interface Comp extends RowDataPacket {
 
 const SELECT = `
   SELECT c.id, c.datetime,
-         c.\`WEIGHT OF INOCULANT\`  AS weight_of_inoculant,
+         ${ACTUAL_DOSE_SQL}         AS weight_of_inoculant, -- measured: sum of FLOW RATE_n
          c.\`CONTENT OF INOCULANT\` AS content_of_inoculant,
          c.\`POURING TIME\`         AS pouring_time,
          c.\`COMPONENT ID\`         AS component_id,
          c.\`BOX COUNT\`            AS box_count,
          c.\`HEAT NO\`              AS heat_no,
          c.\`LADLE\`                AS ladle,
-         c.\`DOSAGE / SEC\`         AS flow_rates
+         ${FLOW_RATES_SQL}          AS flow_rates
     FROM innodose_casting_details_v2 c`;
 
 async function loadComps(p: Pool) {
@@ -75,7 +78,6 @@ async function loadComps(p: Pool) {
   );
   return rows;
 }
-const flowList = (f: unknown) => (typeof f === 'string' && f.length ? f.split(',').map((x) => Number(x) || 0) : []);
 
 export function v1RecordsRouter(store: AdminStore) {
   const r = Router();
@@ -85,7 +87,9 @@ export function v1RecordsRouter(store: AdminStore) {
   const resolveComponent = (comps: Comp[], v: unknown): string | null => {
     const s = String(v ?? 'all');
     if (!s || s === 'all' || s === 'All') return null;
-    const hit = comps.find((c) => String((c as unknown as { id: number }).id) === s || c.component_id === s || c.name === s);
+    // The screen sends components.id: match that first, so a component whose ID is e.g. "5" can't be picked by mistake.
+    const hit = comps.find((c) => String((c as unknown as { id: number }).id) === s)
+      ?? comps.find((c) => sameComponent(c.component_id, s) || c.name === s);
     return hit ? hit.component_id : s;
   };
 
@@ -99,14 +103,14 @@ export function v1RecordsRouter(store: AdminStore) {
     const p = getPool();
     if (!p) return res.status(503).json({ message: 'Records store unavailable' });
     const page = Math.max(1, Number(req.query.page ?? 1));
-    const from = String(req.query.from ?? '0000-01-01');
-    const to = String(req.query.to ?? '9999-12-31');
+    const from = (/^\d{4}-\d{2}-\d{2}$/.test(String(req.query.from ?? '')) ? String(req.query.from) : '0000-01-01');
+    const to = (/^\d{4}-\d{2}-\d{2}$/.test(String(req.query.to ?? '')) ? String(req.query.to) : '9999-12-30');
     const comps = await loadComps(p);
     const compId = resolveComponent(comps, req.query.componentId);
-    const byId = new Map(comps.map((c) => [c.component_id, c]));
+    const byId = new ComponentMap(comps.map((c) => [c.component_id, c] as [string, Comp]));
 
     const [rows] = await p.query<Row[]>(
-      `${SELECT} WHERE DATE(c.datetime) BETWEEN ? AND ? ${compId ? 'AND c.`COMPONENT ID` = ?' : ''} ORDER BY c.datetime DESC`,
+      `${SELECT} WHERE c.datetime >= ? AND c.datetime < DATE_ADD(?, INTERVAL 1 DAY) ${compId ? `AND ${componentKeySql('c.`COMPONENT ID`')} = ${componentKeySql('?')}` : ''}${UNIQUE_DOSE_SQL} ORDER BY c.datetime DESC`,
       compId ? [from, to, compId] : [from, to],
     );
 
@@ -145,12 +149,15 @@ export function v1RecordsRouter(store: AdminStore) {
     if (!p) return res.status(503).json({ message: 'Records store unavailable' });
     const page = Math.max(1, Number(req.query.page ?? 1));
     const comps = await loadComps(p);
-    const ids = comps.filter((c) => c.name === req.params.component || c.component_id === req.params.component).map((c) => c.component_id);
-    if (!ids.length) return res.json({ items: [], page, pageSize: PAGE_SIZE, total: 0, pageCount: 1 });
-    const byId = new Map(comps.map((c) => [c.component_id, c]));
+    const ids = comps.filter((c) => c.name === req.params.component || sameComponent(c.component_id, req.params.component)).map((c) => c.component_id);
+    // Not in the component master (e.g. "PQR" straight from the machine): still list its doses by that COMPONENT ID.
+    if (!ids.length) ids.push(String(req.params.component));
+    // compared against the unpadded COMPONENT ID (see where below)
+    for (let i = 0; i < ids.length; i++) ids[i] = cleanComponentId(ids[i]);
+    const byId = new ComponentMap(comps.map((c) => [c.component_id, c] as [string, Comp]));
     const machine = await machineName(p, req.query.machineId && req.query.machineId !== 'all' ? req.query.machineId : 'm1');
 
-    const where = 'DATE(c.datetime) = ? AND c.`COMPONENT ID` IN (?)';
+    const where = `DATE(c.datetime) = ? AND ${componentKeySql('c.`COMPONENT ID`')} IN (?)${UNIQUE_DOSE_SQL}`;
     const [[{ total }]] = (await p.query<(RowDataPacket & { total: number })[]>(
       `SELECT COUNT(*) AS total FROM innodose_casting_details_v2 c WHERE ${where}`, [req.params.date, ids],
     )) as unknown as [[{ total: number }]];
@@ -159,6 +166,8 @@ export function v1RecordsRouter(store: AdminStore) {
       [req.params.date, ids, PAGE_SIZE, (page - 1) * PAGE_SIZE],
     );
 
+    // box number "B-<CURRENT DAY DOSES>", same as the Live Dashboard (BOX COUNT holds unusable values, e.g. 2.4e-41)
+    const labels = (await dayLabels(p, [String(req.params.date)])).v2;
     const items = rows.map((row) => {
       const comp = byId.get(row.component_id);
       const actual = num(row.weight_of_inoculant);
@@ -172,12 +181,12 @@ export function v1RecordsRouter(store: AdminStore) {
         dosingTime: `${hms(start)} - ${hms(end)}`,
         durationSec: dur,
         machine,
-        boxNo: `B-${row.box_count ?? row.id}`,
+        boxNo: boxLabel(labels, row.id),
         status: LABEL[state],
-        totalActualDose: `${actual == null ? 0 : Math.round(actual)} gms`,
+        totalActualDose: `${(actual == null ? 0 : actual).toFixed(2)} gms`,
         totalExpectedDose: exp ? `${Math.round(exp * 0.95)} - ${Math.round(exp * 1.05)} gms` : '—',
         inoculantFlowRate: `${comp?.flow_rate_gms_sec ?? 0} gms/sec`,
-        inoculantContent: row.content_of_inoculant == null ? '—' : `${row.content_of_inoculant} %`,
+        inoculantContent: row.content_of_inoculant == null ? '—' : `${Math.round(Number(row.content_of_inoculant) * 100) / 100} %`,
         bunchWeight: `${comp?.bunch_weight_kg ?? 0} kg`,
         pouringTime: `${dur} sec`,
         pouringTarget: `Target - ${comp?.pouring_time_sec ?? 0}`,
@@ -187,7 +196,12 @@ export function v1RecordsRouter(store: AdminStore) {
         grade: comp?.grade ?? '—',
         pattern: comp?.pattern || '—',
         inoculantType: comp?.inoculant_name ?? '—',
-        dosagePerSec: flowList(row.flow_rates).slice(0, dur || undefined).join(', ') || '—',
+        // JSON array, e.g. [3.33, 3.31, 3.32]
+        dosagePerSec: (() => {
+          // every logged second, exactly as stored in FLOW RATE_n (not rounded, not cut at POURING TIME)
+          const v = flowTexts(row.flow_rates).slice(0, flowSampleCount(row.flow_rates));
+          return v.length ? `[${v.join(', ')}]` : '—';
+        })(),
         alerts: state === 'over' || state === 'under' || state === 'miss' ? LABEL[state] : '_',
       };
     });
@@ -201,12 +215,9 @@ export function v1RecordsRouter(store: AdminStore) {
     const row = rows[0];
     if (!row) return res.json([]);
     const start = parseDt(row.datetime);
-    const flow = flowList(row.flow_rates).slice(0, Math.max(1, Math.min(40, Math.round(row.pouring_time ?? 40))));
-    let acc = 0;
-    res.json(flow.map((v, i) => {
-      acc += v;
-      return { time: hms(new Date(start.getTime() + i * 1000)), grams: Number(acc.toFixed(1)) };
-    }));
+    // every stored sample (not cut at POURING TIME), 2 decimals: the last point = the box's Total Actual Dose
+    // exact running total of the stored values (same as the Live Dashboard), each point to 2 decimals
+    res.json(exactCumulative(row.flow_rates).map((g, i) => ({ time: hms(new Date(start.getTime() + i * 1000)), grams: g })));
   });
 
   r.get('/records/across-molds', auth, async (req, res) => {
@@ -214,18 +225,20 @@ export function v1RecordsRouter(store: AdminStore) {
     if (!p) return res.status(503).json({ message: 'Records store unavailable' });
     const component = String(req.query.component ?? '');
     const comps = await loadComps(p);
-    const comp = comps.find((c) => c.name === component || c.component_id === component);
+    const comp = comps.find((c) => c.name === component || sameComponent(c.component_id, component));
     if (!comp) return res.json({ component, bars: [], tolerance: { min: 0, max: 0 } });
+    const day = String(req.query.date ?? '');
     const [rows] = await p.query<Row[]>(
-      `${SELECT} WHERE DATE(c.datetime) = ? AND c.\`COMPONENT ID\` = ? ORDER BY c.datetime ASC`,
-      [String(req.query.date ?? ''), comp.component_id],
+      `${SELECT} WHERE DATE(c.datetime) = ? AND ${componentKeySql('c.`COMPONENT ID`')} = ${componentKeySql('?')}${UNIQUE_DOSE_SQL} ORDER BY c.datetime ASC`,
+      [day, comp.component_id],
     );
+    const labels = (await dayLabels(p, [day])).v2;
     const exp = comp.expected_dosage_gms;
     res.json({
       component,
       bars: rows.map((row) => ({
-        boxNo: `B-${row.box_count ?? row.id}`,
-        grams: Math.round(num(row.weight_of_inoculant) ?? 0),
+        boxNo: boxLabel(labels, row.id),
+        grams: Math.round((num(row.weight_of_inoculant) ?? 0) * 100) / 100,
         state: classify(num(row.weight_of_inoculant), exp),
       })),
       tolerance: { min: Math.round(exp * 0.95), max: Math.round(exp * 1.05) },
@@ -241,14 +254,14 @@ export function v1RecordsRouter(store: AdminStore) {
     const p = getPool();
     if (!p) return res.status(503).json({ message: 'Records store unavailable' });
     const page = Math.max(1, Number(req.query.page ?? 1));
-    const from = String(req.query.from ?? '0000-01-01');
-    const to = String(req.query.to ?? '9999-12-31');
+    const from = (/^\d{4}-\d{2}-\d{2}$/.test(String(req.query.from ?? '')) ? String(req.query.from) : '0000-01-01');
+    const to = (/^\d{4}-\d{2}-\d{2}$/.test(String(req.query.to ?? '')) ? String(req.query.to) : '9999-12-30');
     const comps = await loadComps(p);
     const compId = resolveComponent(comps, req.query.componentId);
-    const byId = new Map(comps.map((c) => [c.component_id, c]));
+    const byId = new ComponentMap(comps.map((c) => [c.component_id, c] as [string, Comp]));
     const machine = await machineName(p, req.query.machineId && req.query.machineId !== 'all' ? req.query.machineId : 'm1');
     const [rows] = await p.query<Row[]>(
-      `${SELECT} WHERE DATE(c.datetime) BETWEEN ? AND ? ${compId ? 'AND c.`COMPONENT ID` = ?' : ''} ORDER BY c.datetime DESC`,
+      `${SELECT} WHERE c.datetime >= ? AND c.datetime < DATE_ADD(?, INTERVAL 1 DAY) ${compId ? `AND ${componentKeySql('c.`COMPONENT ID`')} = ${componentKeySql('?')}` : ''}${UNIQUE_DOSE_SQL} ORDER BY c.datetime DESC`,
       compId ? [from, to, compId] : [from, to],
     );
     const all = rows
@@ -258,14 +271,16 @@ export function v1RecordsRouter(store: AdminStore) {
         return { row, comp, state };
       })
       .filter((x) => x.state !== 'optimal');
-    const items = all.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE).map(({ row, comp, state }) => {
+    const pageRows = all.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE);
+    const labels = (await dayLabels(p, pageRows.map(({ row }) => String(row.datetime).slice(0, 10)))).v2;
+    const items = pageRows.map(({ row, comp, state }) => {
       const t = parseDt(row.datetime);
       return {
         id: alertId(row.id),
         date: String(row.datetime).slice(0, 10),
         time: hms(t),
         alertType: LABEL[state],
-        boxNo: `B-${row.box_count ?? row.id}`,
+        boxNo: boxLabel(labels, row.id),
         doseId: row.id,
         component: comp?.name ?? row.component_id,
         machine,
@@ -287,11 +302,11 @@ export function v1RecordsRouter(store: AdminStore) {
     const row = rows[0];
     if (!row) return res.status(404).json({ message: 'Alert not found' });
     const comps = await loadComps(p);
-    const comp = comps.find((c) => c.component_id === row.component_id);
+    const comp = comps.find((c) => sameComponent(c.component_id, row.component_id));
     const state = classify(num(row.weight_of_inoculant), comp?.expected_dosage_gms ?? null);
     res.json({
       id: aid, date: String(row.datetime).slice(0, 10), time: hms(parseDt(row.datetime)), alertType: LABEL[state],
-      boxNo: `B-${row.box_count ?? row.id}`, doseId: row.id, component: comp?.name ?? row.component_id,
+      boxNo: boxLabel((await dayLabels(p, [String(row.datetime).slice(0, 10)])).v2, row.id), doseId: row.id, component: comp?.name ?? row.component_id,
       machine: await machineName(p, 'm1'), acknowledgedBy: acked.get(aid),
     });
   });

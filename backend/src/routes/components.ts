@@ -66,7 +66,7 @@ function getPool(): Pool | null {
     user: process.env.MYSQL_USER ?? 'root',
     password: process.env.MYSQL_PASSWORD ?? '',
     database: process.env.MYSQL_DATABASE ?? 'inodose_test',
-    waitForConnections: true, connectionLimit: 5,
+    waitForConnections: true, enableKeepAlive: true, keepAliveInitialDelay: 10000, connectionLimit: 5,
   });
   return pool;
 }
@@ -90,8 +90,9 @@ interface ComponentInput {
 }
 
 function fieldsFromInput(input: ComponentInput) {
-  const min = input.pouringTempC?.min ?? input.pouringTempMin ?? 0;
-  const max = input.pouringTempC?.max ?? input.pouringTempMax ?? 0;
+  // Flat keys first: they are what the Configurations form edits (pouringTempC is the legacy nested form).
+  const min = input.pouringTempMin ?? input.pouringTempC?.min ?? 0;
+  const max = input.pouringTempMax ?? input.pouringTempC?.max ?? 0;
   const name = input.componentName ?? input.name ?? '';
   const flow = input.inoculantFlowRate ?? input.flowRateGmsPerSec ?? 0;
   return {
@@ -119,6 +120,42 @@ async function usernameFrom(req: Request, store?: AdminStore): Promise<string | 
   if (!token) return null;
   const u = await store.userFromSession(token);
   return u?.username ?? null;
+}
+
+/** Remember deleted component IDs so the dose-data sync (lib/autoComponents.ts) does not add them back. */
+async function rememberDeleted(p: Pool, ids: (string | number)[], who: string | null): Promise<void> {
+  if (!ids.length) return;
+  await retargetMachineStateFor(p, ids);
+  const [rows] = await p.query<RowDataPacket[]>(
+    `SELECT component_id FROM components WHERE id IN (${ids.map(() => '?').join(',')})`, ids,
+  );
+  for (const r of rows) {
+    await p.query(
+      'INSERT INTO components_deleted (component_id, deleted_by) VALUES (?, ?) ON DUPLICATE KEY UPDATE deleted_at = CURRENT_TIMESTAMP, deleted_by = VALUES(deleted_by)',
+      [r.component_id, who],
+    );
+  }
+}
+
+async function retargetMachineStateFor(p: Pool, ids: (string | number)[]): Promise<void> {
+  const [rows] = await p.query<RowDataPacket[]>(
+    `SELECT component_id FROM components WHERE id IN (${ids.map(() => '?').join(',')})`, ids,
+  );
+  await retargetMachineState(p, rows.map((r) => String(r.component_id)), null);
+}
+
+/**
+ * Keep machine_state in step with the component master. The PLC job stamps machine_state.current_component_id
+ * onto every new dose row, so a renamed / deleted component id left there would keep coming back.
+ */
+async function retargetMachineState(p: Pool, oldIds: string[], newId: string | null): Promise<void> {
+  if (!oldIds.length) return;
+  const ph = oldIds.map(() => '?').join(',');
+  for (const col of ['current_component_id', 'applied_component_id']) {
+    try {
+      await p.query(`UPDATE machine_state SET ${col} = ? WHERE ${col} IN (${ph})`, [newId, ...oldIds]);
+    } catch { /* older database without this column */ }
+  }
 }
 
 export function componentsRouter(adminStore?: AdminStore) {
@@ -170,6 +207,8 @@ export function componentsRouter(adminStore?: AdminStore) {
          f.flow_rate_gms_sec, f.expected_dosage_gms, f.grade, f.pattern, f.inoculant_id, f.bunch_weight_kg, f.active, who],
       );
       const id = (out as { insertId: number }).insertId;
+      // Added again by hand: let it be managed normally from now on.
+      await p.query('DELETE FROM components_deleted WHERE component_id = ?', [f.component_id]);
       const [rows] = await p.query<ComponentRow[]>(`${COMP_SELECT} WHERE c.id = ?`, [id]);
       res.status(201).json(shape(rows[0]));
     } catch (e) {
@@ -183,6 +222,8 @@ export function componentsRouter(adminStore?: AdminStore) {
     try {
       const f = fieldsFromInput(req.body);
       const who = await usernameFrom(req, adminStore);
+      const [before] = await p.query<ComponentRow[]>('SELECT component_id FROM components WHERE id = ?', [req.params.id]);
+      const oldId = before[0]?.component_id;
       await p.query(
         `UPDATE components SET
            component_id = ?, name = ?, pouring_temp_min_c = ?, pouring_temp_max_c = ?,
@@ -193,6 +234,12 @@ export function componentsRouter(adminStore?: AdminStore) {
          f.flow_rate_gms_sec, f.expected_dosage_gms, f.grade, f.pattern, f.inoculant_id, f.bunch_weight_kg, f.active, who,
          req.params.id],
       );
+      if (oldId && oldId !== f.component_id) {
+        // Renamed: the old id must not be re-added from old dose rows, and the machine runs the new id.
+        await p.query('INSERT IGNORE INTO components_deleted (component_id, deleted_by) VALUES (?, ?)', [oldId, who]);
+        await p.query('DELETE FROM components_deleted WHERE component_id = ?', [f.component_id]);
+        await retargetMachineState(p, [oldId], f.component_id);
+      }
       const [rows] = await p.query<ComponentRow[]>(`${COMP_SELECT} WHERE c.id = ?`, [req.params.id]);
       if (!rows[0]) return res.status(404).json({ error: 'Not found' });
       res.json(shape(rows[0]));
@@ -204,8 +251,13 @@ export function componentsRouter(adminStore?: AdminStore) {
   r.delete('/components/:id', async (req, res) => {
     const p = getPool();
     if (!p) return res.status(503).json({ error: 'Components store unavailable' });
-    await p.query('DELETE FROM components WHERE id = ?', [req.params.id]);
-    res.status(204).end();
+    try {
+      await rememberDeleted(p, [req.params.id], await usernameFrom(req, adminStore));
+      await p.query('DELETE FROM components WHERE id = ?', [req.params.id]);
+      res.status(204).end();
+    } catch (e) {
+      res.status(400).json({ error: (e as Error).message });
+    }
   });
 
   // Bulk delete: DELETE /components  { ids: [...] }  (API contract)
@@ -217,8 +269,13 @@ export function componentsRouter(adminStore?: AdminStore) {
       return res.status(400).json({ message: 'ids (non-empty array) is required.' });
     }
     const placeholders = ids.map(() => '?').join(',');
-    await p.query(`DELETE FROM components WHERE id IN (${placeholders})`, ids as (string | number)[]);
-    res.status(204).end();
+    try {
+      await rememberDeleted(p, ids as (string | number)[], await usernameFrom(req, adminStore));
+      await p.query(`DELETE FROM components WHERE id IN (${placeholders})`, ids as (string | number)[]);
+      res.status(204).end();
+    } catch (e) {
+      res.status(400).json({ error: (e as Error).message });
+    }
   });
 
   return r;

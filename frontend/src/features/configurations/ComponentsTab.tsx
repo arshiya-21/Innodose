@@ -16,6 +16,7 @@ function validate(c: ComponentInput): Errors {
   if (c.pouringTempMin <= 0) e.pouringTempMin = 'Enter a minimum temperature';
   if (c.pouringTempMax <= c.pouringTempMin) e.pouringTempMax = 'Maximum must be greater than minimum';
   if (c.pouringTimeSec <= 0) e.pouringTimeSec = 'Enter a pouring time';
+  else if (c.pouringTimeSec > 100) e.pouringTimeSec = 'Pouring time must be 1 – 100 sec';
   if (c.inoculantFlowRate <= 0) e.inoculantFlowRate = 'Enter a flow rate';
   if (c.expectedDosageGms <= 0) e.expectedDosageGms = 'Enter an expected dosage';
   if (!c.grade.trim()) e.grade = 'Grade is required';
@@ -57,8 +58,11 @@ export function ComponentsTab() {
     const c = rows.find((r) => r.id === selected[0]);
     if (!c) return;
     const { id, inoculantName: _n, ...rest } = c;
+    // Drop the legacy duplicate keys (pouringTempC / name / flowRateGmsPerSec) the API also returns:
+    // the backend would otherwise prefer them over the values edited in this form.
+    const { pouringTempC: _t, name: _nm, flowRateGmsPerSec: _f, ...clean } = rest as typeof rest & { pouringTempC?: unknown; name?: unknown; flowRateGmsPerSec?: unknown };
     setEditing(id);
-    setForm({ ...rest, inoculantId: rest.inoculantId ?? '' });
+    setForm({ ...clean, inoculantId: clean.inoculantId ?? '' });
     setErrors({});
     setFormOpen(true);
   };

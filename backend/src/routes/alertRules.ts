@@ -6,12 +6,13 @@
  *   percent of expected = actual / expected * 100
  *
  *   Over Dose     : deviation  >  +max
- *   Under Dose    : deviation  <  -max
- *   Pipe Chocked  : percent of expected < min      (alert.py: actual < expected * min/100)
- *   Dose Missed   : percent of expected < min      (also: no actual / no master dosage)
+ *   Under Dose    : deviation  <  -min
+ *   Pipe Chocked  : min <= percent of expected < max
+ *   Dose Missed   : min <= percent of expected < max      (no reading = 0 %; no expected dosage = no alert)
  *
- * A tolerance of 0 on Pipe Chocked / Dose Missed means "never trigger".
- * Over/Under Dose with 0/0 (never configured) fall back to 5/5 (±5 %).
+ * Pipe Chocked / Dose Missed use Min AND Max (a band); Over Dose uses only Max, Under Dose only Min.
+ * A Max of 0 on Pipe Chocked / Dose Missed means "never trigger".
+ * Over/Under Dose never configured (no saved row) fall back to ±5 %.
  */
 
 export type Tol = { min: number; max: number };
@@ -24,10 +25,10 @@ export const DEFAULT_TOLERANCE: Record<string, Tol> = {
 
 /** Tolerance for one alert type, applying the ±5 % default when it was left at 0/0. */
 export function tolFor(map: TolMap, alertType: string): Tol {
+  // Exactly what was saved; the ±5 % default applies only when nothing was ever saved for this alert.
   const t = map.get(alertType);
-  const d = DEFAULT_TOLERANCE[alertType];
-  if (d && (!t || (t.min === 0 && t.max === 0))) return d;
-  return t ?? { min: 0, max: 0 };
+  if (t && Number.isFinite(t.min) && Number.isFinite(t.max)) return t;
+  return DEFAULT_TOLERANCE[alertType] ?? { min: 0, max: 0 };
 }
 
 /**
@@ -50,20 +51,23 @@ export function classifyDose(
   enabled: (alertType: string) => boolean,
 ): LiveAlertType | null {
   const missEnabled = enabled('Dose Missed');
-  if (actual == null || expected == null || expected === 0) return missEnabled ? 'Dose Miss' : null;
+  // Alerts follow the set limits only. Without an expected dosage (component not configured) there is nothing
+  // to compare against, so no alert. A dose with no reading counts as 0 % of expected (Dose Missed if Min > 0).
+  if (expected == null || !Number.isFinite(Number(expected)) || Number(expected) <= 0) return null;
+  const a = actual == null || !Number.isFinite(Number(actual)) ? 0 : Number(actual);
 
-  const pct = (actual / expected) * 100;
+  const pct = (a / Number(expected)) * 100;
   const deviation = pct - 100;
 
-  if (missEnabled) {
-    const { min } = tolFor(tols, 'Dose Missed');
-    if (min > 0 && pct < min) return 'Dose Miss';
-  }
-  if (enabled('Pipe Chocked')) {
-    const { min } = tolFor(tols, 'Pipe Chocked');
-    if (min > 0 && pct < min) return 'Pipe Choked';
-  }
+  // Pipe Chocked and Dose Missed each use BOTH values as a band of % of expected:  Min ≤ % < Max  (Max 0 = off).
+  // e.g. Pipe Chocked 0–20, Dose Missed 20–40 → below 20 % Pipe Chocked, 20 % up to 40 % Dose Missed.
+  // If the two bands overlap, the band that starts lower wins (equal start → Pipe Chocked).
+  const bands: { type: LiveAlertType; min: number; max: number }[] = [];
+  if (enabled('Pipe Chocked')) bands.push({ type: 'Pipe Choked', ...tolFor(tols, 'Pipe Chocked') });
+  if (missEnabled) bands.push({ type: 'Dose Miss', ...tolFor(tols, 'Dose Missed') });
+  bands.sort((x, y) => x.min - y.min);
+  for (const b of bands) if (b.max > 0 && pct >= Math.max(b.min, 0) && pct < b.max) return b.type;
   if (enabled('Over Dose') && deviation > tolFor(tols, 'Over Dose').max) return 'Over Dose';
-  if (enabled('Under Dose') && deviation < -tolFor(tols, 'Under Dose').max) return 'Under Dose';
+  if (enabled('Under Dose') && deviation < -tolFor(tols, 'Under Dose').min) return 'Under Dose';
   return null;
 }

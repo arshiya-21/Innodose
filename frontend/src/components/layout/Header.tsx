@@ -3,6 +3,7 @@ import { Button, Icon, Select } from '@/components/ui';
 import { useAlerts } from '@/context/AlertsContext';
 import { useBranding } from '@/context/BrandingContext';
 import { useMachine } from '@/context/MachineContext';
+import { useLiveShift } from '@/hooks/useLiveShift';
 import wordmark from '@/assets/images/inodose-wordmark.png';
 
 const BANNER_MS = 2 * 60 * 1000;
@@ -16,7 +17,8 @@ export interface HeaderProps {
 
 export function Header({ sidebarOpen, onToggleSidebar, showMachineSelector }: HeaderProps) {
   const { headerAlert, acknowledge } = useAlerts();
-  const { machines, machineId, setMachineId, shift } = useMachine();
+  const { machines, machineId, setMachineId, shift: serverShift } = useMachine();
+  const shift = useLiveShift(serverShift); // ticks every second
   const { branding } = useBranding();
 
   // The banner closes by itself 2 minutes after the alert happened (it stays in the alerts list, unacknowledged).
